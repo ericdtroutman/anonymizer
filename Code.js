@@ -61,6 +61,19 @@
  *  is (the tool fills in the names it could read). The name area is painted
  *  white and the page saved as a flat picture, so the name is really gone.
  *  A test where a name still shows up is held back, NOT sent to Claude.
+ * Version 28 (2026-11-09): you box the names yourself. The tool no longer
+ *  tries to find and swap names inside each file (slow, and it missed some).
+ *  Cleaning now just turns each submission into a PDF named by its code and
+ *  keeps it PRIVATE in "3 Processed originals/<assignment>/Check names". The
+ *  card's "Check names" button shows every student's pages: the tool draws a
+ *  suggested box wherever it finds a class-list name in the typed words; you
+ *  fix those, box anything it missed (pictures, faces, handwriting) and press
+ *  Checked. Boxes save as you go. "Commit all checked" then paints out every
+ *  box (those pages become flat pictures; the others stay as they are, minus
+ *  links, comments and file info) and saves the clean files to "2 Ready for
+ *  Claude", right from your browser. If a class-list name still shows in the
+ *  typed words, that student is held back and nothing is sent.
+ *  Switch: NAME_BOXES below (false puts back the version 27 name swapping).
  * Version 27 (2026-11-04): projects and assignments only. Paper tests and
  *  quizzes are turned off (you grade those by hand). The app no longer shows
  *  the Paper test tile, scan uploads, Match names, answer keys, held tests or
@@ -213,7 +226,8 @@
  */
 
 const APP = 'Anonymizer';
-const APP_VERSION = 27;
+const APP_VERSION = 28;
+const NAME_BOXES = true;       // Version 28: you box names in Check names; the tool doesn't swap them
 const PAPER_TESTS_OFF = true;   // Version 27: paper tests and quizzes are graded by hand, not in this tool   // Version 17: the app compares this with the newest version from Rowan
 const TAB_ROSTER = 'Roster';
 const TAB_KEY = 'Key';
@@ -433,6 +447,8 @@ function notDoneAlert_(ui, r) {
 function doneLine_(r) {
   if (r.text) return r.text;
   if (r.scansRead !== undefined) return r.run + ': ' + r.progress + ' from the scans. Next: Match names (the button on the test\'s card in the app, or Anonymizer > Paper tests > Match names and remove them).';
+  if (NAME_BOXES) return r.run + ': ' + r.made + ' file(s) ready for you to check for names. Click "Check names" on its card. Nothing goes to Rowan until you commit it.' +
+    (r.flagged ? ' ' + r.flagged + ' have a note for you (you will see it in Check names, or on the Log tab if no file was made).' : '');
   return r.run + ': ' + r.made + ' clean file(s) in "2 Ready for Claude/' + r.run +
     (r.added ? '/' + r.outName + '" (late or extra work; same codes as before)' : '"') +
     (r.flagged ? '. ' + r.flagged + ' need a quick look (see the Log tab).' : '.') +
@@ -665,8 +681,15 @@ async function processBatch_(run, inbox, f, roster, start) {
   try { ss_().getSheetByName(TAB_LOG).setColumnWidth(3, 90); } catch (e) { /* ignore */ }
 
   // Where this batch's clean files go
-  let outFolder = null;
-  try { outFolder = DriveApp.getFolderById(props.getProperty(outKey)); if (outFolder.isTrashed()) outFolder = null; } catch (e) { outFolder = null; }
+  let outFolder = null, stageLate = false;
+  if (NAME_BOXES) {
+    // Version 28: every file waits in the PRIVATE Check names folder until you box the names and commit it
+    outFolder = stagingFolder_(run);
+    stageLate = hasWork_(folderByName_(f.ready, run));
+    if (props.getProperty(madeKey) === null) props.setProperties({ [madeKey]: '0', [flagKey]: '0' });
+  } else {
+    try { outFolder = DriveApp.getFolderById(props.getProperty(outKey)); if (outFolder.isTrashed()) outFolder = null; } catch (e) { outFolder = null; }
+  }
   if (!outFolder) {
     const main = folderByName_(f.ready, run);
     const already = hasWork_(main);
@@ -683,7 +706,8 @@ async function processBatch_(run, inbox, f, roster, start) {
     rules: buildRules_(roster, codeMap),
     outFolder: outFolder, temp: f.temp,
     fuzzy: buildFuzzy_(roster), start: start,
-    added: outFolder.getName().indexOf('Added ') === 0
+    added: NAME_BOXES ? stageLate : outFolder.getName().indexOf('Added ') === 0,
+    boxMode: NAME_BOXES
   };
 
   let made = 0, flagged = 0, timedOut = false;
@@ -729,7 +753,8 @@ async function processBatch_(run, inbox, f, roster, start) {
     if (outName) made++;
     flagged++;
     if (bumpKey_(run, code, outName, notes.join(' ')) > 0 && ctx.added) notes.push(ALREADY_HAD);
-    log_(run, code, outName ? 'Saved ' + outName : 'No file made', notes.join(' '));
+    log_(run, code, outName ? (NAME_BOXES ? 'Waiting in Check names: ' : 'Saved ') + outName : 'No file made', notes.join(' '));
+    if (NAME_BOXES && outName) stageRow_(run, outFolder, outName, code, stageLate, notes.join(' '));
     grp.files.forEach(file => { try { file.moveTo(doneFolder); } catch (e) { /* leave it */ } });
     clearTries_(tryId);
   }
@@ -767,7 +792,8 @@ async function processBatch_(run, inbox, f, roster, start) {
     if (result.code && bumpKey_(run, result.code, result.outName, result.note) > 0 && ctx.added) {
       result.note = (result.note ? result.note + ' ' : '') + ALREADY_HAD;
     }
-    log_(run, result.code || '?', result.outName ? 'Saved ' + result.outName : 'No file made', result.note || '');
+    log_(run, result.code || '?', result.outName ? (NAME_BOXES ? 'Waiting in Check names: ' : 'Saved ') + result.outName : 'No file made', result.note || '');
+    if (NAME_BOXES && result.outName) stageRow_(run, outFolder, result.outName, result.code, stageLate, result.note);
     try { file.moveTo(doneFolder); } catch (e) { /* leave it */ }
     clearTries_(ids[i]);
   }
@@ -2733,6 +2759,888 @@ function frame(f, page){
 </script>
 </body>`;
 
+/* ===================== CHECK NAMES (version 28) ===================== */
+/*
+ * The tool no longer tries to find and swap names (that was slow and missed some). Each submission
+ * is turned into a PDF, named by its code, and kept PRIVATE in
+ * "3 Processed originals/<assignment>/Check names (has names, NOT sent to Claude)".
+ * Check names (a button on the card) shows every page. The tool suggests a box wherever it finds a
+ * class-list name in the typed words; Eric fixes the boxes, adds any it missed (pictures, faces,
+ * handwriting) and marks each student Checked. Boxes save as he goes (hidden "Name Boxes" tab).
+ * Commit all runs in Eric's browser: a page with a box becomes a flat picture with the boxes painted
+ * white; every other page is copied as it is, minus links, comments and file info. The new file is
+ * saved straight to "2 Ready for Claude/<assignment>" and the private copy is deleted. Before saving,
+ * the typed words are searched again: if a class-list name still shows (not boxed, and not marked
+ * "not a name"), that student is held back and nothing is sent.
+ * Names and IDs only move inside Eric's school account (his browser and his Drive).
+ */
+const CHECK_FOLDER = 'Check names (has names, NOT sent to Claude)';
+const TAB_BOXES = 'Name Boxes';
+const BOX_HEADERS = ['Assignment', 'File ID', 'Code', 'Goes to', 'Status', 'Boxes', 'Note', 'Held because', 'Updated'];
+const CODED_NAME_RE = /^(S-\d{4})(-\d+)?\.(pdf|png|jpe?g)$/i;
+
+function ensureBoxTab_() {
+  const sh = ensureSheet_(TAB_BOXES, BOX_HEADERS);
+  try { if (!sh.isSheetHidden()) sh.hideSheet(); } catch (e) { /* ignore */ }
+  return sh;
+}
+
+/** This assignment's private Check names folder (made if missing). */
+function stagingFolder_(run) { return folderByName_(folderByName_(folders_().done, run), CHECK_FOLDER); }
+
+/** A file waiting in this assignment's Check names folder, or an error. */
+function stagedFile_(run, fileId) {
+  run = String(run || '');
+  const file = DriveApp.getFileById(String(fileId));
+  if (file.isTrashed()) throw new Error('That file is gone. Close Check names and open it again.');
+  if (!CODED_NAME_RE.test(file.getName())) throw new Error('That is not a coded file.');
+  const doneId = folders_().done.getId();
+  let ok = false;
+  const p = file.getParents();
+  while (p.hasNext()) {
+    const fo = p.next();
+    if (fo.getName() !== CHECK_FOLDER) continue;
+    const gp = fo.getParents();
+    while (gp.hasNext()) {
+      const g = gp.next();
+      if (g.getName() !== run) continue;
+      const g2 = g.getParents();
+      while (g2.hasNext()) if (g2.next().getId() === doneId) ok = true;
+    }
+  }
+  if (!ok) throw new Error('That file is not waiting in Check names for "' + run + '".');
+  return file;
+}
+
+/** A folder Rowan can see for this assignment: "2 Ready for Claude/<run>" or one of its Added folders. */
+function readyTarget_(run, folderId) {
+  const fo = DriveApp.getFolderById(String(folderId));
+  const readyId = folders_().ready.getId();
+  const isRun = x => {
+    if (x.getName() !== run) return false;
+    const pp = x.getParents();
+    while (pp.hasNext()) if (pp.next().getId() === readyId) return true;
+    return false;
+  };
+  if (isRun(fo)) return fo;
+  const p = fo.getParents();
+  while (p.hasNext()) if (isRun(p.next())) return fo;
+  throw new Error('That is not a folder for "' + run + '" in "2 Ready for Claude".');
+}
+
+/** Name Boxes rows for one assignment, by file id: { row, code, goes, status, boxes, note, held }. */
+function boxRows_(run) {
+  const sh = ensureBoxTab_();
+  const out = {};
+  sh.getDataRange().getValues().forEach((r, i) => {
+    if (!i || String(r[0]) !== run || !r[1]) return;
+    out[String(r[1])] = { row: i + 1, code: String(r[2]), goes: String(r[3] || 'Ready'), status: String(r[4] || ''),
+      boxes: String(r[5] || ''), note: String(r[6] || ''), held: String(r[7] || '') };
+  });
+  return out;
+}
+
+/** Called while the Inbox is cleaned: one row per file made, so Check names knows where it goes and any note. */
+function stageRow_(run, folder, outName, code, late, note) {
+  let id = '';
+  const it = folder.getFilesByName(outName);
+  while (it.hasNext()) { const x = it.next(); if (!x.isTrashed()) id = x.getId(); }
+  if (!id) return;
+  ensureBoxTab_().appendRow([run, id, code, late ? 'Added' : 'Ready', '', '', String(note || '').trim(), '', new Date()]);
+}
+
+/** Everything a class-list name can look like, longest first (for the boxes the tool suggests). */
+function nameTerms_(roster) {
+  const out = {};
+  roster.forEach(s => {
+    variantsFor_(s).forEach(v => { out[String(v).toLowerCase()] = true; });
+    if (s.id && s.id.length >= 4) out[s.id] = true;
+    if (s.email) out[s.email] = true;
+  });
+  return Object.keys(out).sort((a, b) => b.length - a.length);
+}
+
+/** Everything the Check names page needs. Runs in your school account; names show only to you. Through rpc. */
+function checkData(run) {
+  run = String(run || '');
+  const folder = stagingFolder_(run);
+  const rows = boxRows_(run);
+  const files = [];
+  const it = folder.getFiles();
+  while (it.hasNext()) {
+    const fl = it.next();
+    if (fl.isTrashed()) continue;
+    const m = fl.getName().match(CODED_NAME_RE);
+    if (!m) continue;
+    const r = rows[fl.getId()] || {};
+    let saved = null;
+    try { saved = r.boxes ? JSON.parse(r.boxes) : null; } catch (e) { saved = null; }
+    files.push({ id: fl.getId(), code: m[1].toUpperCase(), name: fl.getName(), mime: fl.getMimeType(), size: fl.getSize(),
+      status: r.status || '', saved: saved, note: r.note || '', held: r.held || '', late: r.goes === 'Added' });
+  }
+  const names = {}, unmatched = {};
+  ss_().getSheetByName(TAB_KEY).getDataRange().getValues().slice(1).forEach(r => {
+    if (String(r[0]) !== run) return;
+    if (/^UNMATCHED: /.test(String(r[2]))) unmatched[String(r[1])] = String(r[2]).replace(/^UNMATCHED: /, '');
+    else if (String(r[2]).trim()) names[String(r[1])] = String(r[2]).trim();
+  });
+  const roster = readRoster_();
+  return {
+    run: run, files: files, names: names, unmatched: unmatched, terms: nameTerms_(roster),
+    students: roster.slice().sort((a, b) => a.raw.localeCompare(b.raw)).map(s => ({ id: s.id, label: s.raw }))
+  };
+}
+
+/** Saves one student's boxes (and Checked, or not). status: '' or 'checked' ('held' stays held until you check it again). Through rpc. */
+function checkSave(run, fileId, boxesJson, status) {
+  run = String(run || '');
+  status = String(status || '');
+  if (['', 'checked', 'held'].indexOf(status) < 0) return { ok: false, error: 'Unknown status.' };
+  try { JSON.parse(String(boxesJson || '{}')); } catch (e) { return { ok: false, error: 'The boxes did not save. Try again.' }; }
+  const lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    const file = stagedFile_(run, fileId);
+    const code = file.getName().match(CODED_NAME_RE)[1].toUpperCase();
+    const sh = ensureBoxTab_();
+    const r = boxRows_(run)[file.getId()];
+    if (r) {
+      sh.getRange(r.row, 3).setValue(code);
+      sh.getRange(r.row, 5, 1, 5).setValues([[status, String(boxesJson || ''), r.note, status === 'checked' ? '' : r.held, new Date()]]);
+    } else {
+      const late = hasWork_(folderByName_(folders_().ready, run));
+      sh.appendRow([run, file.getId(), code, late ? 'Added' : 'Ready', status, String(boxesJson || ''), '', '', new Date()]);
+    }
+    return { ok: true };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/** One waiting file, for the page (when the browser can't get it from Drive itself). Through rpc. */
+function checkFileChunk(run, fileId, start, len) {
+  const file = stagedFile_(run, fileId);
+  start = Math.max(0, Number(start) || 0);
+  const end = Math.min(file.getSize(), start + (Number(len) || 4718592)) - 1;
+  if (end < start) return '';
+  const r = UrlFetchApp.fetch('https://www.googleapis.com/drive/v3/files/' + file.getId() + '?alt=media', {
+    headers: { Authorization: 'Bearer ' + ScriptApp.getOAuthToken(), Range: 'bytes=' + start + '-' + end }, muteHttpExceptions: true });
+  if (r.getResponseCode() !== 206 && r.getResponseCode() !== 200) throw new Error('Drive would not send the file (error ' + r.getResponseCode() + ').');
+  let bytes = r.getContent();
+  if (r.getResponseCode() === 200 && bytes.length > end - start + 1) bytes = bytes.slice(start, end + 1);
+  return Utilities.base64Encode(bytes);
+}
+
+/** A waiting file belongs to someone else (or the tool couldn't tell whose it is): give it that student's code. Through rpc. */
+function checkMove(run, fileId, studentId) {
+  run = String(run || '');
+  const lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    const roster = readRoster_();
+    const s = roster.filter(x => x.id === String(studentId))[0];
+    if (!s) return { ok: false, error: 'Pick a student from the list.' };
+    const real = ensureCodes_(run, roster)[studentKey_(s)];
+    const file = stagedFile_(run, fileId);
+    const m = file.getName().match(CODED_NAME_RE);
+    const from = m[1].toUpperCase();
+    if (from === real) return { ok: true, text: 'That file already belongs to ' + s.raw + '.' };
+    const newName = nextOutName_(real, '.' + m[3].toLowerCase(), file.getParents().next());
+    file.setName(newName);
+    const sh = ensureBoxTab_();
+    const r = boxRows_(run)[file.getId()];
+    if (r) sh.getRange(r.row, 3).setValue(real);
+    deleteRows_(ss_().getSheetByName(TAB_KEY), x => x[0] === run && String(x[1]) === from && /^UNMATCHED: /.test(String(x[2])), 2);
+    bumpKey_(run, real, newName, 'Moved here from ' + from + ' in Check names.');
+    log_(run, real, 'Moved in Check names', 'Was ' + from + '. Now ' + newName + '.');
+    return { ok: true, code: real, text: 'Moved. That file now belongs to ' + s.raw + ' (' + real + ').' };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/** Where one checked file goes and its name there. Names handed out are held for 15 minutes so files saved at the same time never share one. Through rpc. */
+function commitTarget(run, fileId) {
+  run = String(run || '');
+  const lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    const file = stagedFile_(run, fileId);
+    const code = file.getName().match(CODED_NAME_RE)[1].toUpperCase();
+    const r = boxRows_(run)[file.getId()];
+    if (!r || r.status !== 'checked') return { ok: false, error: 'Mark this student Checked first.' };
+    const main = folderByName_(folders_().ready, run);
+    const today = Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'yyyy-MM-dd');
+    const target = r.goes === 'Added' ? folderByName_(main, 'Added ' + today + ' (send these)') : main;
+    const cache = CacheService.getScriptCache();
+    let name = code + '.pdf', n = 2;
+    while (target.getFilesByName(name).hasNext() || cache.get('resv:' + target.getId() + ':' + name)) name = code + '-' + (n++) + '.pdf';
+    cache.put('resv:' + target.getId() + ':' + name, '1', 900);
+    return { ok: true, folderId: target.getId(), name: name, code: code };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/** Backup upload (when the browser can't save to Drive itself): starts it through the script. Through rpc. */
+function commitUploadStart(run, folderId, name, size) {
+  run = String(run || '');
+  const folder = readyTarget_(run, folderId);
+  name = String(name || '');
+  if (!/^S-\d{4}(-\d+)?\.pdf$/.test(name)) throw new Error('That is not a coded file name.');
+  const resp = UrlFetchApp.fetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id', {
+    method: 'post', contentType: 'application/json; charset=UTF-8', muteHttpExceptions: true,
+    headers: { Authorization: 'Bearer ' + ScriptApp.getOAuthToken(), 'X-Upload-Content-Type': 'application/pdf', 'X-Upload-Content-Length': String(size) },
+    payload: JSON.stringify({ name: name, parents: [folder.getId()], mimeType: 'application/pdf' })
+  });
+  const h = resp.getHeaders() || {};
+  const url = h['Location'] || h['location'];
+  if (resp.getResponseCode() >= 300 || !url) throw new Error('Google Drive would not start the upload (error ' + resp.getResponseCode() + ').');
+  const token = Utilities.getUuid();
+  CacheService.getUserCache().put('up:' + token, JSON.stringify({ url: url, kind: 'commit', run: run, parent: folder.getId(), size: Number(size) }), 21600);
+  return { token: token, chunk: UPLOAD_CHUNK };
+}
+
+/** The clean file is saved: delete the private copy (it has names) and note it. Through rpc. */
+function commitDone(run, fileId, newId, flat, all) {
+  run = String(run || '');
+  const lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    const staged = stagedFile_(run, fileId);
+    const nf = DriveApp.getFileById(String(newId));
+    if (!/^S-\d{4}(-\d+)?\.pdf$/.test(nf.getName())) return { ok: false, error: 'The saved file has the wrong name.' };
+    let ok = false;
+    const p = nf.getParents();
+    while (p.hasNext()) { try { readyTarget_(run, p.next().getId()); ok = true; } catch (e) { /* not this one */ } }
+    if (!ok) return { ok: false, error: 'The saved file is not in "2 Ready for Claude/' + run + '".' };
+    const code = nf.getName().match(/^(S-\d{4})/)[1];
+    deleteForever_(staged.getId());
+    const r = boxRows_(run)[String(fileId)];
+    if (r) ensureBoxTab_().deleteRow(r.row);
+    flat = Number(flat) || 0;
+    log_(run, code, 'Saved ' + nf.getName() + ' (names checked' + (all ? ', every page saved as a picture' : flat ? ', ' + flat + ' page(s) covered' : '') + ')', '');
+    return { ok: true };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/** A name still shows: keep the file private and say why. Through rpc. */
+function commitHold(run, fileId, reason) {
+  run = String(run || '');
+  const lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    const file = stagedFile_(run, fileId);
+    const code = file.getName().match(CODED_NAME_RE)[1].toUpperCase();
+    const r = boxRows_(run)[file.getId()];
+    const why = String(reason || 'a name may still show.').slice(0, 400);
+    if (r) {
+      const sh = ensureBoxTab_();
+      sh.getRange(r.row, 5).setValue('held');
+      sh.getRange(r.row, 8, 1, 2).setValues([[why, new Date()]]);
+    }
+    log_(run, code, 'Held in Check names', 'Not sent to Rowan: ' + why);
+    return { ok: true };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function checkHtml_(run) {
+  return '<!doctype html><html><head><meta charset="utf-8">' +
+    '<script src="' + PDFJS_URL + '"></scr' + 'ipt>' +
+    '<script src="' + PDFLIB_URL + '"></scr' + 'ipt>' +
+    '<script>var PDFJS_WORKER=' + JSON.stringify(PDFJS_WORKER_URL) + ';var RUN=' + JSON.stringify(String(run)) + ';</scr' + 'ipt></head>' +
+    CHECK_PAGE_HTML + '</html>';
+}
+
+const CHECK_PAGE_HTML = `
+<body>
+<style>
+  :root{--fg:#1f2933;--muted:#5f6b7a;--line:#dde3ea;--soft:#f4f6f9;--blue:#1a73e8;--blue-soft:#e8f0fe;--green:#137333;--green-soft:#e6f4ea;--red:#c5221f;--red-soft:#fce8e6;--amber:#b06000;--amber-soft:#fef3e0}
+  *{box-sizing:border-box}
+  body{margin:0;font-family:Arial,Helvetica,sans-serif;font-size:14px;color:var(--fg);height:100vh;display:flex;flex-direction:column;background:#fff}
+  .top{display:flex;align-items:center;gap:10px;padding:8px 14px;border-bottom:1px solid var(--line);flex-wrap:wrap}
+  .top select{font-size:14px;padding:5px}
+  .top .who{font-weight:bold;font-size:15px}
+  .top .spacer{flex:1}
+  button{font-size:13px;padding:6px 11px;border-radius:7px;border:1px solid var(--line);background:#fff;cursor:pointer;color:var(--fg)}
+  button.go{background:var(--blue);border-color:var(--blue);color:#fff;font-weight:bold}
+  button.ok{background:var(--green);border-color:var(--green);color:#fff;font-weight:bold;font-size:15px;padding:10px 14px;width:100%}
+  button:disabled{opacity:.45;cursor:default}
+  .grid{flex:1;display:grid;grid-template-columns:230px 1fr 320px;min-height:0}
+  .grid>*{min-height:0;overflow:auto}
+  .list{border-right:1px solid var(--line);background:var(--soft)}
+  .list div{padding:8px 12px;border-bottom:1px solid var(--line);cursor:pointer;display:flex;justify-content:space-between;gap:6px}
+  .list div.on{background:var(--blue-soft);font-weight:bold}
+  .list .s{font-weight:normal;white-space:nowrap}
+  .list .s.checked{color:var(--green)} .list .s.held{color:var(--red)} .list .s.todo{color:var(--muted)}
+  .pages{background:#e9edf2;padding:14px;user-select:none}
+  .pg{position:relative;margin:0 auto 14px;max-width:880px;background:#fff;box-shadow:0 1px 4px rgba(0,0,0,.2);cursor:crosshair}
+  .pg canvas,.pg img{width:100%;display:block;pointer-events:none}
+  .pg .no{position:absolute;left:8px;top:6px;font-size:11px;color:var(--muted);background:rgba(255,255,255,.85);padding:1px 5px;border-radius:3px;pointer-events:none}
+  .cbox{position:absolute;background:rgba(255,255,255,.9);outline:2px solid var(--red);z-index:4}
+  .cbox.sug{outline:2px dashed var(--amber);background:rgba(254,243,224,.85)}
+  .cbox i{position:absolute;left:0;bottom:-17px;font-style:normal;font-size:11px;background:var(--amber);color:#fff;padding:1px 4px;border-radius:3px;white-space:nowrap}
+  .cbox b,.nbox b{position:absolute;right:-11px;top:-11px;width:22px;height:22px;line-height:22px;text-align:center;border-radius:50%;background:var(--red);color:#fff;font-size:14px;cursor:pointer}
+  .nbox{position:absolute;outline:1px dashed #9aa5b1;z-index:3}
+  .nbox b{background:#9aa5b1;font-size:12px}
+  .side{border-left:1px solid var(--line);padding:14px 16px}
+  .side h3{margin:0 0 2px;font-size:18px}
+  .muted{color:var(--muted);font-size:13px}
+  .box{border-radius:8px;padding:9px 11px;margin-top:10px;line-height:1.4}
+  .box.amber{background:var(--amber-soft);color:#4a2f00}
+  .box.red{background:var(--red-soft);color:#5c1210}
+  .box.green{background:var(--green-soft);color:var(--green);font-weight:bold}
+  .box.soft{background:var(--soft)}
+  .box select{width:100%;font-size:14px;padding:6px;margin:6px 0;border:1px solid var(--line);border-radius:7px}
+  .msg{min-height:18px;margin-top:8px;font-weight:bold;color:var(--green)}
+  .msg.err{color:var(--red)}
+  .center{padding:50px;text-align:center;color:var(--muted);line-height:1.5}
+  ul.tips{padding-left:18px;margin:8px 0;color:var(--muted);font-size:13px;line-height:1.45}
+  .modal{position:fixed;inset:0;background:rgba(15,23,42,.45);display:flex;align-items:center;justify-content:center;z-index:20;padding:16px}
+  .modal[hidden]{display:none}
+  .dialog{background:#fff;border-radius:14px;width:540px;max-width:100%;max-height:90vh;overflow:auto;padding:20px 22px;box-shadow:0 10px 40px rgba(0,0,0,.2)}
+  .dialog h3{margin:0 0 10px;font-size:17px}
+  .dialog p{margin:0 0 10px;line-height:1.5}
+  .dialog .row{display:flex;gap:8px;justify-content:flex-end;margin-top:16px}
+  .bar{height:10px;background:var(--soft);border-radius:5px;overflow:hidden;margin:12px 0}
+  .bar i{display:block;height:100%;width:0;background:var(--green);transition:width .3s}
+</style>
+<div class="top">
+  <select id="filter" aria-label="Show">
+    <option value="todo">Not checked yet</option><option value="all">Everyone</option><option value="checked">Checked</option><option value="held">Held back</option>
+  </select>
+  <button id="prev" type="button">&#8592; Previous</button>
+  <span class="who" id="who"></span>
+  <button id="next" type="button">Next &#8594;</button>
+  <span class="muted" id="count"></span>
+  <span class="spacer"></span>
+  <button id="commit" class="go" type="button" disabled>Commit all checked</button>
+</div>
+<div class="grid">
+  <div class="list" id="list"></div>
+  <div class="pages" id="pages"><div class="center">Loading...</div></div>
+  <div class="side" id="side"></div>
+</div>
+<div class="modal" id="modal" hidden><div class="dialog" id="dialog"></div></div>
+<script>
+var $ = function(id){ return document.getElementById(id); };
+function el(tag, cls, text){ var e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined) e.textContent = text; return e; }
+function call(fn){ var args = Array.prototype.slice.call(arguments, 1); return new Promise(function(ok, no){ var r = google.script.run.withSuccessHandler(ok).withFailureHandler(no); r[fn].apply(r, args); }); }
+function rpc(name, args){ return call('rpc', name, args || []); }
+function errText(e){ return (e && e.message) ? e.message : String(e); }
+if (window.pdfjsLib) { try { pdfjsLib.GlobalWorkerOptions.workerSrc = PDFJS_WORKER; } catch (e) {} }
+
+var D = null, files = [], shown = [], at = 0, drawing = 0, ST = {}, RX = null;
+var EMAIL_RX = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}/g;
+
+/* ---------- the class list, as one search pattern ---------- */
+function escRe(s){ return s.replace(/[.*+?^\${}()|[\\]\\\\\\/-]/g, '\\\\$&'); }
+function buildRx(terms){
+  var parts = (terms || []).filter(function(t){ return t && t.length >= 2; }).map(function(t){ return escRe(t).replace(/\\s+/g, '\\\\s+'); });
+  parts.push('[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\\\.[A-Za-z]{2,}');
+  try { return new RegExp('(?<![\\\\p{L}\\\\p{N}_])(?:' + parts.join('|') + ')(?![\\\\p{L}\\\\p{N}_])', 'giu'); }
+  catch (e) { return new RegExp('\\\\b(?:' + parts.join('|') + ')\\\\b', 'gi'); }
+}
+
+/* ---------- loading ---------- */
+function loadData(keepId){
+  return rpc('checkData', [RUN]).then(function(d){
+    D = d; RX = buildRx(d.terms);
+    files = d.files.slice().sort(function(a, b){ return nameOf(a.code).localeCompare(nameOf(b.code)) || a.name.localeCompare(b.name); });
+    files.forEach(function(f){
+      var old = ST[f.id];
+      if (!old) {
+        var sv = f.saved || null;
+        ST[f.id] = { boxes: sv && sv.b ? sv.b : [], notNames: sv && sv.n ? sv.n : [], seen: !!sv };
+      }
+      ST[f.id].status = f.status; ST[f.id].held = f.held || '';
+    });
+    build(keepId);
+  }).catch(function(e){ $('pages').innerHTML = ''; $('pages').appendChild(el('div', 'center', 'Could not load: ' + errText(e))); });
+}
+function nameOf(c){ var n = D && D.names && D.names[c]; return n || (D && D.unmatched && D.unmatched[c] !== undefined ? 'Not matched yet' : c); }
+function statusOf(f){ var s = ST[f.id].status; return s === 'checked' ? 'checked' : s === 'held' ? 'held' : 'todo'; }
+function build(keepId){
+  var flt = $('filter').value;
+  shown = files.filter(function(f){ return flt === 'all' || statusOf(f) === flt; });
+  if (keepId) { var k = shown.map(function(f){ return f.id; }).indexOf(keepId); if (k > -1) at = k; }
+  if (at >= shown.length) at = Math.max(0, shown.length - 1);
+  counts();
+  renderList();
+  if (!shown.length) {
+    $('pages').innerHTML = ''; $('side').innerHTML = ''; $('who').textContent = '';
+    var msg = !files.length ? 'Nothing is waiting. Every file for this assignment has been committed to Rowan (or nothing came in yet).'
+      : flt === 'todo' ? 'Everyone here is checked. Click “Commit all checked” at the top to send them to Rowan.' : 'Nobody here.';
+    $('pages').appendChild(el('div', 'center', msg));
+    return;
+  }
+  show();
+}
+function counts(){
+  var c = files.filter(function(f){ return statusOf(f) === 'checked'; }).length;
+  var h = files.filter(function(f){ return statusOf(f) === 'held'; }).length;
+  $('count').textContent = c + ' of ' + files.length + ' checked' + (h ? ', ' + h + ' held back' : '');
+  $('commit').textContent = c ? 'Commit all checked (' + c + ')' : 'Commit all checked';
+  $('commit').disabled = !c;
+}
+function renderList(){
+  var l = $('list'); l.innerHTML = '';
+  shown.forEach(function(f, i){
+    var r = el('div', i === at ? 'on' : '');
+    r.appendChild(el('span', '', nameOf(f.code) + (f.name.replace(/\\.[a-z]+$/i, '') !== f.code ? ' (' + f.name.replace(/\\.[a-z]+$/i, '').replace(f.code, 'file') + ')' : '')));
+    var s = statusOf(f);
+    r.appendChild(el('span', 's ' + s, s === 'checked' ? '✓ checked' : s === 'held' ? 'held' : ''));
+    r.onclick = function(){ at = i; build(); };
+    l.appendChild(r);
+  });
+}
+
+/* ---------- files (straight from Drive; the script is the backup) ---------- */
+var FILES = {}, FILE_ORDER = [];
+var TOKEN_P = null, TOKEN_AT = 0;
+function token(){ if (TOKEN_P && Date.now() - TOKEN_AT < 40 * 60 * 1000) return TOKEN_P; TOKEN_AT = Date.now(); TOKEN_P = rpc('webDriveToken').catch(function(e){ TOKEN_P = null; throw e; }); return TOKEN_P; }
+function driveBytes(id){
+  return token().then(function(t){ return fetch('https://www.googleapis.com/drive/v3/files/' + encodeURIComponent(id) + '?alt=media', { headers: { Authorization: 'Bearer ' + t } }); })
+    .then(function(r){ if (!r.ok) throw new Error('Drive ' + r.status); return r.arrayBuffer(); }).then(function(b){ return new Uint8Array(b); });
+}
+function b64ToBytes(b){ var raw = atob(b), u = new Uint8Array(raw.length); for (var i = 0; i < raw.length; i++) u[i] = raw.charCodeAt(i); return u; }
+function slowBytes(id, size){
+  var CH = 4718592, parts = [], start = 0;
+  function next(){
+    if (start >= size) { var all = new Uint8Array(parts.reduce(function(n, p){ return n + p.length; }, 0)), o = 0; parts.forEach(function(p){ all.set(p, o); o += p.length; }); return all; }
+    var s0 = start; start += CH;
+    return rpc('checkFileChunk', [RUN, id, s0, CH]).then(function(b){ parts.push(b64ToBytes(b)); return next(); });
+  }
+  return next();
+}
+function getBytes(f){
+  if (!FILES[f.id]) {
+    FILES[f.id] = driveBytes(f.id).catch(function(){ return slowBytes(f.id, f.size); }).catch(function(e){ delete FILES[f.id]; throw e; });
+    FILE_ORDER.push(f.id);
+    while (FILE_ORDER.length > 10) { var old = FILE_ORDER.shift(); if (old !== f.id) delete FILES[old]; }
+  }
+  return FILES[f.id];
+}
+function isImage(f){ return /^image\\//.test(f.mime) || /\\.(png|jpe?g)$/i.test(f.name); }
+
+/* ---------- names in the typed words of a page ---------- */
+function pageHits(page, num){
+  var vp = page.getViewport({ scale: 1 });
+  return page.getTextContent().then(function(tc){
+    var str = '', map = [], prev = null;
+    tc.items.forEach(function(it, k){
+      if (!it.str) { if (it.hasEOL && str && str[str.length - 1] !== ' ') { str += ' '; map.push(null); } return; }
+      if (prev) {
+        var sameLine = Math.abs(prev.transform[5] - it.transform[5]) < 1.5;
+        var gap = it.transform[4] - (prev.transform[4] + prev.width);
+        var h = Math.abs(it.transform[3]) || it.height || 10;
+        if (!(sameLine && gap < h * 0.25 && gap > -h)) { str += ' '; map.push(null); }
+      }
+      for (var c = 0; c < it.str.length; c++) map.push({ k: k, c: c });
+      str += it.str;
+      prev = it;
+      if (it.hasEOL) { str += ' '; map.push(null); prev = null; }
+    });
+    var hits = [], m;
+    RX.lastIndex = 0;
+    while ((m = RX.exec(str))) {
+      if (!m[0]) { RX.lastIndex++; continue; }
+      var r = null;
+      for (var i = m.index; i < m.index + m[0].length; i++) {
+        var mp = map[i]; if (!mp) continue;
+        var it = tc.items[mp.k], t = it.transform, n = it.str.length || 1;
+        var hh = Math.hypot(t[2], t[3]) || it.height || 10;
+        var x0 = t[4] + it.width * (mp.c / n), x1 = t[4] + it.width * ((mp.c + 1) / n);
+        var q = vp.convertToViewportRectangle([x0, t[5] - hh * 0.25, x1, t[5] + hh * 0.95]);
+        var cr = { a: Math.min(q[0], q[2]), b: Math.min(q[1], q[3]), c: Math.max(q[0], q[2]), d: Math.max(q[1], q[3]) };
+        r = r ? { a: Math.min(r.a, cr.a), b: Math.min(r.b, cr.b), c: Math.max(r.c, cr.c), d: Math.max(r.d, cr.d) } : cr;
+      }
+      if (!r) continue;
+      var x = Math.max(0, r.a / vp.width - 0.006), y = Math.max(0, r.b / vp.height - 0.004);
+      hits.push({ p: num, t: m[0].replace(/\\s+/g, ' '), x: x, y: y, w: Math.min(1 - x, (r.c - r.a) / vp.width + 0.012), h: Math.min(1 - y, (r.d - r.b) / vp.height + 0.008) });
+    }
+    return hits;
+  }).catch(function(){ return []; });
+}
+function center(b){ return { x: b.x + b.w / 2, y: b.y + b.h / 2 }; }
+function coveredBy(h, boxes){ var c = center(h); return boxes.some(function(b){ return b.p === h.p && c.x >= b.x - 0.01 && c.x <= b.x + b.w + 0.01 && c.y >= b.y - 0.01 && c.y <= b.y + b.h + 0.01; }); }
+function dismissed(h, nn){ var c = center(h); return nn.some(function(n){ var d = center(n); return n.p === h.p && String(n.t).toLowerCase() === String(h.t).toLowerCase() && Math.abs(d.x - c.x) < 0.03 && Math.abs(d.y - c.y) < 0.03; }); }
+
+/* ---------- showing one student ---------- */
+var PAGES = {};
+function show(){
+  var f = shown[at], st = ST[f.id];
+  renderList();
+  $('who').textContent = nameOf(f.code) + (nameOf(f.code) !== f.code ? '  (' + f.code + ')' : '');
+  $('prev').disabled = at === 0; $('next').disabled = at >= shown.length - 1;
+  PAGES = {};
+  var pages = $('pages'); pages.innerHTML = ''; pages.appendChild(el('div', 'center', 'Loading the pages...'));
+  var mine = ++drawing;
+  side(f);
+  var done;
+  st.ready = new Promise(function(ok){ done = ok; });
+  getBytes(f).then(function(bytes){
+    if (mine !== drawing) return;
+    pages.innerHTML = '';
+    if (isImage(f)) {
+      var pg = el('div', 'pg'); pg.dataset.num = '1'; var im = el('img'); im.alt = 'Student work';
+      im.src = URL.createObjectURL(new Blob([bytes], { type: f.mime || 'image/png' }));
+      pg.appendChild(im); pages.appendChild(pg); PAGES[1] = pg; drawBoxes(f, 1);
+      st.seen = true; done(); side(f); return;
+    }
+    return pdfjsLib.getDocument({ data: bytes.slice() }).promise.then(function(doc){
+      var n = 0, found = [];
+      function one(){
+        if (mine !== drawing) return;
+        if (n >= doc.numPages) {
+          if (!st.seen) { found.forEach(function(h){ if (!coveredBy(h, st.boxes)) st.boxes.push(h); }); st.seen = true; if (found.length) queueSave(f); }
+          st.found = found.length; st.pagesCount = doc.numPages;
+          Object.keys(PAGES).forEach(function(k){ drawBoxes(f, Number(k)); });
+          done(); side(f); return;
+        }
+        n++;
+        var num = n;
+        return doc.getPage(num).then(function(page){
+          var w = Math.max(320, Math.min(880, pages.clientWidth - 28));
+          var base = page.getViewport({ scale: 1 });
+          var ratio = window.devicePixelRatio || 1;
+          var vp = page.getViewport({ scale: (w / base.width) * ratio });
+          var pg = el('div', 'pg'); pg.dataset.num = String(num); PAGES[num] = pg;
+          var cv = el('canvas'); cv.width = vp.width; cv.height = vp.height; pg.appendChild(cv);
+          pg.appendChild(el('span', 'no', 'page ' + num + ' of ' + doc.numPages));
+          pages.appendChild(pg);
+          return page.render({ canvasContext: cv.getContext('2d'), viewport: vp }).promise
+            .then(function(){ return pageHits(page, num); })
+            .then(function(h){ found = found.concat(h); drawBoxes(f, num); return one(); });
+        });
+      }
+      return one();
+    });
+  }).catch(function(e){ if (mine === drawing) { pages.innerHTML = ''; pages.appendChild(el('div', 'center', 'Could not load this file: ' + errText(e))); done(); } });
+  setTimeout(prefetch, 500);
+}
+function prefetch(){ [at + 1, at + 2].forEach(function(i){ var q = shown[i]; if (q) getBytes(q).catch(function(){}); }); }
+
+/* ---------- boxes ---------- */
+function drawBoxes(f, num){
+  var pg = PAGES[num]; if (!pg) return;
+  var st = ST[f.id];
+  Array.prototype.slice.call(pg.querySelectorAll('.cbox,.nbox')).forEach(function(b){ b.remove(); });
+  function place(d, b){ d.style.left = (b.x * 100) + '%'; d.style.top = (b.y * 100) + '%'; d.style.width = (b.w * 100) + '%'; d.style.height = (b.h * 100) + '%'; }
+  st.boxes.filter(function(b){ return b.p === num; }).forEach(function(b){
+    var d = el('div', 'cbox' + (b.t ? ' sug' : '')); place(d, b);
+    if (b.t) { d.appendChild(el('i', '', 'found: ' + b.t)); d.title = 'The tool found "' + b.t + '" here. Click the x if it is not a name.'; }
+    var x = el('b', '', '×'); x.title = b.t ? 'Not a name (leave it showing)' : 'Remove this box';
+    x.onmousedown = function(e){ e.stopPropagation(); };
+    x.onclick = function(e){ e.stopPropagation(); st.boxes = st.boxes.filter(function(q){ return q !== b; }); if (b.t) st.notNames.push(b); changed(f); drawBoxes(f, num); };
+    d.appendChild(x); pg.appendChild(d);
+  });
+  st.notNames.filter(function(b){ return b.p === num; }).forEach(function(b){
+    var d = el('div', 'nbox'); place(d, b); d.title = 'You said "' + b.t + '" is not a name. Click the arrow to cover it after all.';
+    var u = el('b', '', '↺'); u.title = 'Cover it after all';
+    u.onmousedown = function(e){ e.stopPropagation(); };
+    u.onclick = function(e){ e.stopPropagation(); st.notNames = st.notNames.filter(function(q){ return q !== b; }); st.boxes.push(b); changed(f); drawBoxes(f, num); };
+    d.appendChild(u); pg.appendChild(d);
+  });
+}
+$('pages').onmousedown = function(e){
+  if (e.button !== 0) return;
+  var f = shown[at]; if (!f) return;
+  var pg = e.target.closest ? e.target.closest('.pg') : null;
+  if (!pg || e.target.tagName === 'B' || (e.target.closest && e.target.closest('.cbox,.nbox'))) return;
+  e.preventDefault();
+  var r = pg.getBoundingClientRect();
+  var x0 = (e.clientX - r.left) / r.width, y0 = (e.clientY - r.top) / r.height;
+  var box = { p: Number(pg.dataset.num), x: x0, y: y0, w: 0, h: 0 };
+  var d = el('div', 'cbox'); pg.appendChild(d);
+  function move(ev){
+    var x1 = Math.min(1, Math.max(0, (ev.clientX - r.left) / r.width)), y1 = Math.min(1, Math.max(0, (ev.clientY - r.top) / r.height));
+    box.x = Math.min(x0, x1); box.y = Math.min(y0, y1); box.w = Math.abs(x1 - x0); box.h = Math.abs(y1 - y0);
+    d.style.left = (box.x * 100) + '%'; d.style.top = (box.y * 100) + '%'; d.style.width = (box.w * 100) + '%'; d.style.height = (box.h * 100) + '%';
+  }
+  function up(){
+    document.removeEventListener('mousemove', move); document.removeEventListener('mouseup', up);
+    d.remove();
+    if (box.w < 0.005 || box.h < 0.003) return;
+    ST[f.id].boxes.push(box); changed(f); drawBoxes(f, box.p);
+  }
+  document.addEventListener('mousemove', move); document.addEventListener('mouseup', up);
+};
+
+/* ---------- saving (as you go, so closing the page loses nothing) ---------- */
+var SAVES = {}, PENDING = {};
+function changed(f){ queueSave(f); side(f); }
+function queueSave(f){
+  clearTimeout(SAVES[f.id]);
+  SAVES[f.id] = setTimeout(function(){ saveNow(f); }, 1200);
+}
+function saveNow(f, status){
+  clearTimeout(SAVES[f.id]); delete SAVES[f.id];
+  var st = ST[f.id];
+  if (status !== undefined) st.status = status;
+  var body = JSON.stringify({ b: st.boxes, n: st.notNames });
+  var p = rpc('checkSave', [RUN, f.id, body, st.status === 'held' ? 'held' : (st.status || '')]).then(function(r){
+    if (r && r.ok === false) throw new Error(r.error);
+    return r;
+  });
+  PENDING[f.id] = p.catch(function(){});
+  return p;
+}
+function flushSaves(){
+  Object.keys(SAVES).forEach(function(id){ var f = files.filter(function(x){ return x.id === id; })[0]; if (f) saveNow(f); });
+  return Promise.all(Object.keys(PENDING).map(function(k){ return PENDING[k]; }));
+}
+
+/* ---------- the side panel ---------- */
+function side(f){
+  var s = $('side'); s.innerHTML = '';
+  var st = ST[f.id];
+  s.appendChild(el('h3', '', nameOf(f.code)));
+  s.appendChild(el('div', 'muted', f.code + (f.late ? ' · late work' : '') + (f.name.replace(/\\.[a-z]+$/i, '') !== f.code ? ' · second file' : '')));
+  var stat = statusOf(f);
+  if (stat === 'checked') s.appendChild(el('div', 'box green', '✓ Checked. It goes to Rowan when you click Commit.'));
+  if (stat === 'held') s.appendChild(el('div', 'box red', 'Held back: ' + (st.held || 'a name may still show.') + ' Fix the boxes, then mark it Checked again.'));
+  if (f.note) s.appendChild(el('div', 'box amber', f.note));
+  if (D.unmatched[f.code] !== undefined) {
+    var u = el('div', 'box amber', 'The tool could not tell whose this is (file: ' + D.unmatched[f.code] + '). Who is it?');
+    studentPicker(u, f, 'Match'); s.appendChild(u);
+  } else {
+    var w = el('details'); w.style.marginTop = '10px';
+    w.appendChild(el('summary', 'muted', 'Wrong student? Move this file'));
+    var wb = el('div', 'box soft'); studentPicker(wb, f, 'Move it'); w.appendChild(wb); s.appendChild(w);
+  }
+  var n = st.boxes.length, pagesWith = {};
+  st.boxes.forEach(function(b){ pagesWith[b.p] = true; });
+  var info = el('div', 'box soft');
+  info.appendChild(el('div', '', n ? n + ' box' + (n === 1 ? '' : 'es') + ' on ' + Object.keys(pagesWith).length + ' page' + (Object.keys(pagesWith).length === 1 ? '' : 's') + '. Those pages become pictures; the rest stay as they are.' : 'No boxes yet.'));
+  if (st.found) info.appendChild(el('div', 'muted', 'The tool found ' + st.found + ' class-list name' + (st.found === 1 ? '' : 's') + ' in the typed words and boxed them (amber). Click the x on one that isn’t really a name.'));
+  if (st.notNames.length) info.appendChild(el('div', 'muted', st.notNames.length + ' you marked “not a name” (gray dashes).'));
+  s.appendChild(info);
+  var tips = el('ul', 'tips');
+  ['Drag a box over every name, face, signature or email.', 'The tool only finds typed names. Look at pictures, handwriting and title slides yourself.', 'Press Enter for Checked and go to the next student.'].forEach(function(t){ tips.appendChild(el('li', '', t)); });
+  s.appendChild(tips);
+  var ok = el('button', 'ok', stat === 'checked' ? 'Next student →' : 'Checked ✓  Next student'); ok.type = 'button'; ok.id = 'okBtn';
+  ok.onclick = function(){ markChecked(f); };
+  s.appendChild(ok);
+  if (stat === 'checked') { var un = el('button', '', 'Mark not checked'); un.type = 'button'; un.style.marginTop = '8px'; un.onclick = function(){ saveNow(f, '').then(function(){ counts(); renderList(); side(f); }).catch(function(e){ say(errText(e), true); }); }; s.appendChild(un); }
+  var msg = el('div', 'msg'); msg.id = 'msg'; s.appendChild(msg);
+}
+function say(t, bad){ var m = $('msg'); if (m) { m.className = 'msg' + (bad ? ' err' : ''); m.textContent = t; } }
+function markChecked(f){
+  var st = ST[f.id];
+  if (statusOf(f) === 'checked') { goNext(); return; }
+  var b = $('okBtn'); if (b) { b.disabled = true; b.textContent = 'Saving...'; }
+  (st.ready || Promise.resolve()).then(function(){ return saveNow(f, 'checked'); }).then(function(){
+    st.held = '';
+    counts();
+    if ($('filter').value === 'todo') { build(); }   // this student drops off the "not checked" list
+    else { goNext(); }
+  }).catch(function(e){ if (b) { b.disabled = false; b.textContent = 'Checked ✓  Next student'; } say(errText(e), true); });
+}
+function goNext(){ if (at < shown.length - 1) { at++; show(); } else { build(); } }
+
+function studentPicker(box, f, label){
+  var sel = el('select'); sel.appendChild(el('option', '', 'Pick the student...')); sel.options[0].value = '';
+  D.students.forEach(function(s){ var o = el('option', '', s.label); o.value = s.id; sel.appendChild(o); });
+  var mb = el('button', 'go', label); mb.type = 'button';
+  var msg = el('div', 'msg');
+  mb.onclick = function(){
+    if (!sel.value) { msg.className = 'msg err'; msg.textContent = 'Pick the student first.'; return; }
+    mb.disabled = true; msg.className = 'msg'; msg.textContent = 'Moving...';
+    flushSaves().then(function(){ return rpc('checkMove', [RUN, f.id, sel.value]); }).then(function(r){
+      if (!r || !r.ok) throw new Error((r && r.error) || 'That did not work.');
+      return loadData(f.id).then(function(){ say(r.text); });
+    }).catch(function(e){ mb.disabled = false; msg.className = 'msg err'; msg.textContent = errText(e); });
+  };
+  box.appendChild(sel); box.appendChild(mb); box.appendChild(msg);
+}
+
+/* ---------- commit: paint out the boxes and send the clean files to Rowan's folder ---------- */
+function canvasJpg(cv){ return new Promise(function(ok, no){ cv.toBlob(function(b){ if (!b) return no(new Error('Could not make the picture.')); b.arrayBuffer().then(function(a){ ok(new Uint8Array(a)); }, no); }, 'image/jpeg', 0.88); }); }
+function paint(cv, boxes){
+  var x = cv.getContext('2d'); x.fillStyle = '#fff';
+  boxes.forEach(function(b){ x.fillRect(Math.floor(b.x * cv.width) - 2, Math.floor(b.y * cv.height) - 2, Math.ceil(b.w * cv.width) + 4, Math.ceil(b.h * cv.height) + 4); });
+}
+/* One page drawn big, boxes painted white: { jpg, W, H } with W and H in points (the page as it shows). */
+function flatPage(doc, num, boxes){
+  return doc.getPage(num).then(function(page){
+    var base = page.getViewport({ scale: 1 });
+    var vp = page.getViewport({ scale: Math.min(3, 1700 / base.width) });
+    var cv = document.createElement('canvas'); cv.width = Math.round(vp.width); cv.height = Math.round(vp.height);
+    var x = cv.getContext('2d'); x.fillStyle = '#fff'; x.fillRect(0, 0, cv.width, cv.height);
+    return page.render({ canvasContext: x, viewport: vp }).promise.then(function(){ paint(cv, boxes); return canvasJpg(cv); })
+      .then(function(jpg){ return { jpg: jpg, W: base.width, H: base.height }; });
+  });
+}
+function blankInfo(out, code){
+  out.setTitle(code); out.setAuthor(''); out.setSubject(''); out.setKeywords([]);
+  out.setCreator('Student Work Anonymizer'); out.setProducer('Student Work Anonymizer');
+  return out;
+}
+function addFlat(out, fp){ return out.embedJpg(fp.jpg).then(function(img){ out.addPage([fp.W, fp.H]).drawImage(img, { x: 0, y: 0, width: fp.W, height: fp.H }); }); }
+function buildPdf(f, doc, bytes, byPage){
+  var L = window.PDFLib;
+  var flatAll = function(){
+    return L.PDFDocument.create().then(function(out){
+      var chain = Promise.resolve();
+      for (var i = 1; i <= doc.numPages; i++) (function(n){ chain = chain.then(function(){ return flatPage(doc, n, byPage[n] || []).then(function(fp){ return addFlat(out, fp); }); }); })(i);
+      return chain.then(function(){ return blankInfo(out, f.code).save(); }).then(function(b){ return { bytes: b, flat: doc.numPages, all: true }; });
+    });
+  };
+  return L.PDFDocument.load(bytes, { ignoreEncryption: true, updateMetadata: false }).then(function(src){
+    if (src.isEncrypted || src.getPageCount() !== doc.numPages) return flatAll();
+    return L.PDFDocument.create().then(function(out){
+      var chain = Promise.resolve(), flat = 0;
+      for (var i = 0; i < doc.numPages; i++) (function(i){
+        chain = chain.then(function(){
+          if (byPage[i + 1]) { flat++; return flatPage(doc, i + 1, byPage[i + 1]).then(function(fp){ return addFlat(out, fp); }); }
+          return out.copyPages(src, [i]).then(function(cp){
+            var p = cp[0];
+            ['Annots', 'AA'].forEach(function(k){ try { p.node.delete(L.PDFName.of(k)); } catch (e) {} });   // links, comments, page actions
+            out.addPage(p);
+          });
+        });
+      })(i);
+      return chain.then(function(){ return blankInfo(out, f.code).save(); }).then(function(b){ return { bytes: b, flat: flat, all: false }; });
+    });
+  }).catch(function(){ return flatAll(); });
+}
+function buildFromImage(f, bytes, boxes){
+  var L = window.PDFLib;
+  return new Promise(function(ok, no){
+    var im = new Image(); im.onload = function(){ ok(im); }; im.onerror = function(){ no(new Error('The picture would not open.')); };
+    im.src = URL.createObjectURL(new Blob([bytes], { type: f.mime || 'image/png' }));
+  }).then(function(im){
+    var cv = document.createElement('canvas'); cv.width = im.naturalWidth; cv.height = im.naturalHeight;
+    var x = cv.getContext('2d'); x.fillStyle = '#fff'; x.fillRect(0, 0, cv.width, cv.height); x.drawImage(im, 0, 0);
+    paint(cv, boxes);
+    return canvasJpg(cv).then(function(jpg){
+      var land = cv.width > cv.height, W = land ? 792 : 612, H = land ? 612 : 792, s = Math.min(W / cv.width, H / cv.height);
+      return L.PDFDocument.create().then(function(out){
+        return out.embedJpg(jpg).then(function(img){
+          out.addPage([W, H]).drawImage(img, { x: (W - cv.width * s) / 2, y: (H - cv.height * s) / 2, width: cv.width * s, height: cv.height * s });
+          return blankInfo(out, f.code).save();
+        });
+      });
+    }).then(function(b){ return { bytes: b, flat: 1, all: true }; });
+  });
+}
+/* Saves straight to Drive from this page; the script's upload is the backup. */
+function upload(folderId, name, bytes){
+  var direct = token().then(function(t){
+    return fetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + t, 'Content-Type': 'application/json; charset=UTF-8', 'X-Upload-Content-Type': 'application/pdf', 'X-Upload-Content-Length': String(bytes.length) },
+      body: JSON.stringify({ name: name, parents: [folderId], mimeType: 'application/pdf' })
+    });
+  }).then(function(r){
+    var loc = r.headers.get('Location') || r.headers.get('location');
+    if (!r.ok || !loc) throw new Error('no upload address');
+    return fetch(loc, { method: 'PUT', headers: { 'Content-Type': 'application/pdf' }, body: bytes });
+  }).then(function(r){ if (!r.ok) throw new Error('Drive ' + r.status); return r.json(); }).then(function(j){ if (!j || !j.id) throw new Error('no file id'); return j.id; });
+  return direct.catch(function(){ return slowUpload(folderId, name, bytes); });
+}
+function toB64(u8){ var s = '', step = 32768; for (var i = 0; i < u8.length; i += step) s += String.fromCharCode.apply(null, u8.subarray(i, i + step)); return btoa(s); }
+function slowUpload(folderId, name, bytes){
+  return rpc('commitUploadStart', [RUN, folderId, name, bytes.length]).then(function(st){
+    var at0 = 0;
+    function next(){
+      var piece = bytes.subarray(at0, Math.min(bytes.length, at0 + st.chunk)), start = at0;
+      return call('webUploadChunk', st.token, start, toB64(piece)).then(function(r){
+        at0 = start + piece.length;
+        if (r && r.done) { if (!r.id) throw new Error('Drive did not say where it saved the file.'); return r.id; }
+        return next();
+      });
+    }
+    return next();
+  });
+}
+/* One student: check the words again, build the clean file, save it, tell the tool. Returns 'saved' or 'held'. */
+function commitOne(f){
+  var st = ST[f.id], byPage = {};
+  st.boxes.forEach(function(b){ (byPage[b.p] = byPage[b.p] || []).push(b); });
+  return getBytes(f).then(function(bytes){
+    if (isImage(f)) return buildFromImage(f, bytes, byPage[1] || []);
+    return pdfjsLib.getDocument({ data: bytes.slice() }).promise.then(function(doc){
+      var hits = [], chain = Promise.resolve();
+      for (var n = 1; n <= doc.numPages; n++) (function(n){ chain = chain.then(function(){ return doc.getPage(n).then(function(pg){ return pageHits(pg, n); }).then(function(h){ hits = hits.concat(h); }); }); })(n);
+      return chain.then(function(){
+        var open = hits.filter(function(h){ return !coveredBy(h, st.boxes) && !dismissed(h, st.notNames); });
+        if (open.length) {
+          var pgs = {}; open.forEach(function(h){ pgs[h.p] = true; });
+          return { held: 'a class-list name (' + open.slice(0, 3).map(function(h){ return '“' + h.t + '”'; }).join(', ') + ') is still showing on page ' + Object.keys(pgs).join(', ') + '.' };
+        }
+        return buildPdf(f, doc, bytes, byPage);
+      });
+    });
+  }).then(function(r){
+    if (r.held) return rpc('commitHold', [RUN, f.id, r.held]).then(function(){ st.status = 'held'; st.held = r.held; return 'held'; });
+    return rpc('commitTarget', [RUN, f.id]).then(function(t){
+      if (!t || !t.ok) throw new Error((t && t.error) || 'No place to save it.');
+      return upload(t.folderId, t.name, r.bytes).then(function(newId){
+        return rpc('commitDone', [RUN, f.id, newId, r.flat, !!r.all]);
+      });
+    }).then(function(d){ if (!d || !d.ok) throw new Error((d && d.error) || 'Not saved.'); delete FILES[f.id]; return 'saved'; });
+  });
+}
+function queue(jobs, n){ var i = 0; function next(){ if (i >= jobs.length) return Promise.resolve(); var j = jobs[i++]; return j().then(next, next); } var w = []; for (var k = 0; k < (n || 3); k++) w.push(next()); return Promise.all(w); }
+function openDialog(title){ var d = $('dialog'); d.innerHTML = ''; d.appendChild(el('h3', '', title)); $('modal').hidden = false; return d; }
+function closeDialog(){ $('modal').hidden = true; }
+$('commit').onclick = function(){
+  var todo = files.filter(function(f){ return statusOf(f) === 'checked'; });
+  if (!todo.length) return;
+  var left = files.length - todo.length;
+  var d = openDialog('Commit ' + todo.length + ' checked student' + (todo.length === 1 ? '' : 's') + '?');
+  d.appendChild(el('p', '', 'Each boxed page is painted out and saved as a picture. The other pages stay as they are, without links, comments or file info. The clean files go to “2 Ready for Claude” for Rowan.'));
+  if (left) d.appendChild(el('p', '', left + ' not checked yet stay private and are not sent.'));
+  d.appendChild(el('p', '', 'Keep this page open until it finishes.'));
+  var row = el('div', 'row');
+  var no = el('button', '', 'Cancel'); no.type = 'button'; no.onclick = closeDialog;
+  var go = el('button', 'go', 'Commit ' + todo.length); go.type = 'button';
+  row.appendChild(no); row.appendChild(go); d.appendChild(row);
+  go.onclick = function(){
+    var d2 = openDialog('Committing...');
+    var bar = el('div', 'bar'); var fill = el('i'); bar.appendChild(fill); d2.appendChild(bar);
+    var line = el('p', '', 'Getting ready...'); d2.appendChild(line);
+    var saved = 0, held = [], failed = [], doneN = 0;
+    flushSaves().then(function(){
+      return queue(todo.map(function(f){ return function(){
+        return commitOne(f).then(function(r){ if (r === 'saved') saved++; else held.push(f); })
+          .catch(function(e){ failed.push({ f: f, e: errText(e) }); })
+          .then(function(){ doneN++; fill.style.width = (100 * doneN / todo.length) + '%'; line.textContent = doneN + ' of ' + todo.length + ' done...'; });
+      }; }), 3);
+    }).then(function(){
+      var d3 = openDialog('Done');
+      d3.appendChild(el('p', '', saved + ' sent to “2 Ready for Claude.”' + (saved ? ' Tell Rowan “grade.”' : '')));
+      if (held.length) d3.appendChild(el('p', '', held.length + ' held back because a name may still show: ' + held.map(function(f){ return nameOf(f.code); }).join(', ') + '. They are under “Held back.” Fix the boxes and mark them Checked again.'));
+      if (failed.length) d3.appendChild(el('p', '', failed.length + ' did not save (they stay checked, so Commit again to retry): ' + failed.map(function(x){ return nameOf(x.f.code) + ' (' + x.e + ')'; }).join('; ')));
+      var r2 = el('div', 'row'); var okb = el('button', 'go', 'OK'); okb.type = 'button'; okb.onclick = closeDialog; r2.appendChild(okb); d3.appendChild(r2);
+      return loadData();
+    });
+  };
+};
+
+/* ---------- keys and buttons ---------- */
+$('filter').onchange = function(){ at = 0; build(); };
+$('prev').onclick = function(){ if (at > 0) { at--; show(); } };
+$('next').onclick = function(){ if (at < shown.length - 1) { at++; show(); } };
+document.addEventListener('keydown', function(e){
+  if (!$('modal').hidden) return;
+  if (e.target && /INPUT|TEXTAREA|SELECT|BUTTON/.test(e.target.tagName) && e.key === 'Enter') return;
+  if (e.target && /INPUT|TEXTAREA|SELECT/.test(e.target.tagName)) return;
+  if (e.key === 'ArrowRight') $('next').click();
+  if (e.key === 'ArrowLeft') $('prev').click();
+  if (e.key === 'Enter' && shown[at]) { e.preventDefault(); markChecked(shown[at]); }
+});
+loadData();
+</script>
+</body>
+`;
+
 /* ============================ WEB APP (version 12) ================== */
 /*
  * The same tool as a web page with its own link (Deploy > Test deployments
@@ -2944,8 +3852,10 @@ function webStatusFast_() {
   const L2 = driveKids_(L1.filter(x => x.folder).map(x => x.id));
   const level3Parents = [];
   Object.keys(readyRuns).forEach(n => readyRuns[n].forEach(fo => under(L2, fo.id).filter(x => x.folder).forEach(x => level3Parents.push(x.id))));
-  Object.keys(doneRuns).forEach(n => doneRuns[n].forEach(fo => under(L2, fo.id).filter(x => x.folder && x.name === HELD_FOLDER).forEach(x => level3Parents.push(x.id))));
+  Object.keys(doneRuns).forEach(n => doneRuns[n].forEach(fo => under(L2, fo.id).filter(x => x.folder && (x.name === HELD_FOLDER || x.name === CHECK_FOLDER)).forEach(x => level3Parents.push(x.id))));
   const L3 = level3Parents.length ? driveKids_(level3Parents) : [];
+  const boxStatus = {};   // version 28
+  try { const bs = ss_().getSheetByName(TAB_BOXES); if (bs) bs.getDataRange().getValues().slice(1).forEach(r => { if (r[1]) boxStatus[String(r[1])] = String(r[4] || ''); }); } catch (e) { /* none yet */ }
   const filesUnder = (folders, all) => { let n = []; (folders || []).forEach(fo => { n = n.concat(under(all, fo.id).filter(x => !x.folder)); }); return n; };
 
   const names = [];
@@ -2975,6 +3885,10 @@ function webStatusFast_() {
       under(L3, h.id).filter(x => !x.folder).forEach(x => heldList.push({ id: x.id, name: x.name, url: fileUrl(x.id), canSend: /^S-\d{4}(-\d+)?\.pdf$/i.test(x.name) }));
     }));
     const students = Object.keys(codes).length;
+    const staged = [];   // version 28: files waiting in Check names
+    (doneRuns[run] || []).forEach(fo => under(L2, fo.id).filter(x => x.folder && x.name === CHECK_FOLDER).forEach(c => {
+      under(L3, c.id).filter(x => !x.folder && CODED_NAME_RE.test(x.name)).forEach(x => staged.push(x));
+    }));
     const a = {
       run: run,
       paper: !!inboxRuns[run + SCAN_SUFFIX],
@@ -2991,6 +3905,9 @@ function webStatusFast_() {
       graded: g.length,
       tests: testRows[run] || 0,
       curved: curvedRows[run] || 0,
+      toCheck: staged.length,
+      checked: staged.filter(x => boxStatus[x.id] === 'checked').length,
+      heldNames: staged.filter(x => boxStatus[x.id] === 'held').length,
       review: waitingReview[run] || 0,
       toSend: g.filter(c => sentSig[c] !== sig[c]).length,
       canvas: saved[run] || '',
@@ -3003,7 +3920,7 @@ function webStatusFast_() {
       a.paper = false; a.scans = 0; a.toMatch = 0; a.toBuild = 0; a.held = 0; a.heldFiles = []; a.key = null; a.notes = false;
       if (a.tests !== undefined) { a.tests = 0; a.curved = 0; }
     }
-    a.next = a.inbox || a.scans ? 'clean' : a.toMatch ? 'match' : a.toBuild ? 'clean' : a.toGrade ? 'rowan'
+    a.next = a.inbox || a.scans ? 'clean' : a.toMatch ? 'match' : a.toBuild ? 'clean' : a.toCheck ? 'check' : a.toGrade ? 'rowan'
       : a.review ? 'review' : a.toSend ? 'send' : a.graded ? 'finish' : (a.paper || a.canvas || !a.onKey) ? 'get' : 'old';
     return a;
   });
@@ -3084,6 +4001,9 @@ function webStatusSlow_() {
       onKey: pastAssignments_().indexOf(run) > -1,
       checks: checksFor_(run, logRows, dismissedFor_(run)).filter(c => c.kind === 'missing' || !gradedSet[c.code]).length + (unmatchedCount[run] || 0),
       held: doneFo ? filesIn_(doneFo, HELD_FOLDER) : 0,
+      toCheck: doneFo ? filesIn_(doneFo, CHECK_FOLDER) : 0,
+      checked: (() => { try { return Object.values(boxRows_(run)).filter(r => r.status === 'checked').length; } catch (e) { return 0; } })(),
+      heldNames: 0,
       graded: g.length,
       tests: testRows[run] || 0,
       curved: curvedRows[run] || 0,
@@ -3104,7 +4024,7 @@ function webStatusSlow_() {
       a.paper = false; a.scans = 0; a.toMatch = 0; a.toBuild = 0; a.held = 0; a.heldFiles = []; a.key = null; a.notes = false;
       if (a.tests !== undefined) { a.tests = 0; a.curved = 0; }
     }
-    a.next = a.inbox || a.scans ? 'clean' : a.toMatch ? 'match' : a.toBuild ? 'clean' : a.toGrade ? 'rowan'
+    a.next = a.inbox || a.scans ? 'clean' : a.toMatch ? 'match' : a.toBuild ? 'clean' : a.toCheck ? 'check' : a.toGrade ? 'rowan'
       : a.review ? 'review' : a.toSend ? 'send' : a.graded ? 'finish' : (a.paper || a.canvas || !a.onKey) ? 'get' : 'old';
     return a;
   });
@@ -3223,16 +4143,18 @@ async function webProcess_(looseRun) {
   if (built.done) results.push({ text: built.text });
   if (built.stopped) return { ok: true, more: true, text: built.text + ' Still going...' };
   if (!results.length) return { ok: true, text: 'Nothing to clean. The Inbox is empty.' };
+  if (NAME_BOXES) return { ok: true, text: results.map(doneLine_).join('\n\n') };
   const pictures = results.some(r => r.flagged && r.scansRead === undefined && !r.text);
   return { ok: true, text: results.map(doneLine_).join('\n\n') + (pictures ? '\n\nSome files need a quick look (pictures like Canva slides can still show a name). Open Settings > 2 Ready for Claude to skim them before Rowan grades.' : '') };
 }
 
 /** The Review or Match window, to show inside the web page. */
 function webView(name, run) {
-  const html = name === 'review' ? reviewHtml_() : name === 'match' ? matchHtml_() : name === 'viewer' ? viewerHtml_(run) : '';
+  const html = name === 'review' ? reviewHtml_() : name === 'match' ? matchHtml_() : name === 'viewer' ? viewerHtml_(run) : name === 'check' ? checkHtml_(run) : '';
   if (!html) throw new Error('Unknown page.');
   if (name === 'review') ensureReviewTab_();
   if (name === 'viewer') ensureMarksTab_();
+  if (name === 'check') ensureBoxTab_();
   // Inside the app, the window borrows the page's connection to the server, and "close" goes back home
   const shim = '<script>window.google={script:{host:{close:function(){parent.closeView();}}}};' +
     'Object.defineProperty(window.google.script,"run",{get:function(){return parent.google.script.run;}});</scr' + 'ipt>';
@@ -3354,7 +4276,7 @@ function webUploadChunk(token, start, b64) {
     filesMatching_(DriveApp.getFolderById(s.parent), /^blank test/i).forEach(fl => { if (fl.getId() !== id) fl.setTrashed(true); });
     log_(s.run, '-', 'Blank test saved', 'Uploaded in the app.');
   }
-  return { done: true };
+  return { done: true, id: id };
 }
 
 /** A held test you checked: it has no name, so it goes to "2 Ready for Claude/<test>" for Rowan. */
@@ -4456,7 +5378,7 @@ const WEB_HOME_HTML = `<!doctype html>
   <div class="start">
     <button class="tile" id="tPull" type="button"><b>Get projects from Canvas</b><span>Pull new and late submissions for an assignment.</span></button>
     <button class="tile" id="tPaper" type="button"><b>Paper test or quiz</b><span>Upload the class scan and the answer key, then match names.</span></button>
-    <button class="tile" id="tClean" type="button"><b>Clean the Inbox now</b><span>Remove names and make the coded files (auto-run does this every 10 minutes).</span></button>
+    <button class="tile" id="tClean" type="button"><b>Get the Inbox ready now</b><span>Turn new work into coded files for you to check for names (auto-run does this every 10 minutes).</span></button>
   </div>
   <div id="update"></div>
   <div id="loose"></div>
@@ -4828,9 +5750,9 @@ var STEP_NAMES = [['get', 'Get the work'], ['clean', 'Remove names'], ['rowan', 
 function stepState(a){
   var s = {};
   if (a.next === 'old') return s;
-  var hasWork = a.coded > 0 || a.graded > 0 || a.inbox || a.scans || a.toMatch || a.toBuild;
+  var hasWork = a.coded > 0 || a.graded > 0 || a.inbox || a.scans || a.toMatch || a.toBuild || a.toCheck;
   s.get = hasWork ? 'done' : 'now';
-  s.clean = (a.inbox || a.scans || a.toMatch || a.toBuild) ? 'now' : (a.coded || a.graded ? 'done' : '');
+  s.clean = (a.inbox || a.scans || a.toMatch || a.toBuild || a.toCheck) ? 'now' : (a.coded || a.graded ? 'done' : '');
   s.rowan = a.next === 'rowan' ? 'now' : (a.graded && a.graded >= a.coded ? 'done' : '');
   s.review = a.review ? (a.next === 'review' ? 'now' : '') : (a.graded ? 'done' : '');
   s.send = a.toSend ? (a.next === 'send' ? 'now' : '') : (a.graded ? 'done' : '');
@@ -4842,6 +5764,7 @@ function stepState(a){
 }
 function stepText(k, a){
   if (k === 'get') return a.next === 'old' ? 'nothing left' : a.coded ? a.coded + ' student' + (a.coded === 1 ? '' : 's') + (a.extraFiles ? ' (+' + a.extraFiles + ' extra file' + (a.extraFiles === 1 ? '' : 's') + ')' : '') : (a.paper ? 'scan it' : 'pull it');
+  if (k === 'clean' && a.toCheck && !a.inbox) return a.checked ? a.checked + ' of ' + a.toCheck + ' checked' : a.toCheck + ' to check';   // version 28
   if (k === 'clean') return a.toMatch ? a.toMatch + ' pages to match' : (a.inbox || a.scans) ? 'waiting' : a.toBuild ? 'saving' : (a.held ? a.held + ' held' : '');
   if (k === 'rowan') return a.toGrade ? a.toGrade + ' to grade' : (a.graded ? a.graded + ' graded' : '');
   if (k === 'review') return a.review ? a.review + ' waiting' : '';
@@ -4868,7 +5791,8 @@ function render(){
     c.appendChild(sp);
     var act = el('div', 'actions');
     var main = null;
-    if (a.next === 'clean') main = ['Remove names now', function(){ clean(); }];
+    if (a.next === 'clean') main = ['Get them ready to check', function(){ clean(); }];
+    else if (a.next === 'check') main = ['Check names (' + (a.checked ? a.checked + ' of ' : '') + a.toCheck + (a.checked ? ' checked' : '') + ')', function(){ openView('check', 'Check names: ' + a.run, a.run); }];
     else if (a.next === 'match') main = ['Match names (' + a.toMatch + ' pages)', function(){ openView('match', 'Match names and remove them'); }];
     else if (a.next === 'rowan') act.appendChild(el('span', 'wait', 'Waiting for Rowan: open your Rowan chat and say “grade.”'));
     else if (a.next === 'review') main = ['Review ' + a.review + ' answer' + (a.review === 1 ? '' : 's'), function(){ openView('review', 'Review what Rowan was not sure about'); }];
@@ -4876,6 +5800,7 @@ function render(){
     else if (a.next === 'get') main = a.paper ? ['Upload the class scan', function(){ uploadScan(a.run); }] : ['Pull from Canvas', function(){ pull(a.canvas); }];
     if (main) { var m = el('button', 'go', main[0]); m.type = 'button'; m.onclick = main[1]; act.appendChild(m); }
     var extra = [];
+    if (a.toCheck && a.next !== 'check') extra.push(['Check names (' + a.toCheck + ')', function(){ openView('check', 'Check names: ' + a.run, a.run); }]);   // version 28
     if (a.coded || a.graded) extra.push(['See the work', function(){ openView('viewer', a.run, a.run); }]);
     if (a.checks) extra.push(['Look over ' + a.checks + ' flagged', function(){ openView('viewer', a.run, a.run); }]);
     if (a.paper) extra.push([(a.key || a.notes) ? 'Answer key and notes \u2713' : 'Add answer key and notes', function(){ keyDialog(a); }]);
@@ -4976,6 +5901,7 @@ function finishAssignmentFor_(run) {
   if (rv) deleteRows_(rv, r => codes[String(r[1]).trim()] || r[0] === run, 2);
   deleteRows_(ss_().getSheetByName(TAB_SCANS), r => r[0] === run, 2);
   deleteRows_(ss_().getSheetByName(TAB_PLAN), r => r[0] === run, 2);
+  deleteRows_(ss_().getSheetByName(TAB_BOXES), r => r[0] === run, 2);   // version 28
   PropertiesService.getDocumentProperties().deleteProperty('SOUT::' + run);
 
   // Originals left loose by versions 1 to 4 (before they were kept per assignment)
@@ -5055,6 +5981,9 @@ async function processFile_(file, ctx) {
     outName = importScrubExport_(target, MimeType.GOOGLE_SLIDES, 'slides', code, ctx);
   } else if (SHEET_EXT.indexOf(ext) > -1) {
     outName = importScrubExport_(target, MimeType.GOOGLE_SHEETS, 'sheet', code, ctx);
+  } else if (ext === 'pdf' && ctx.boxMode) {   // version 28: kept exactly as turned in; you box the names in Check names
+    outName = nextOutName_(code, '.pdf', ctx.outFolder);
+    ctx.outFolder.createFile(target.getBlob().setName(outName));
   } else if (ext === 'pdf' && ctx.lastTry) {   // version 20: too slow page by page twice; one-step rebuild
     outName = importScrubExport_(target, MimeType.GOOGLE_DOCS, 'doc', code, ctx);
     notes.push('This PDF was too slow to check page by page, so it was rebuilt from its text in one step. Layout or pictures may look different; check it by eye.');
@@ -5140,7 +6069,8 @@ function importScrubExport_(file, targetMime, kind, code, ctx) {
 
 function scrubAndExport_(tmpId, kind, code, ctx) {
   try {
-    if (kind === 'doc') scrubDocument_(tmpId, ctx.rules);
+    if (ctx.boxMode) { /* version 28: converted only; you box the names in Check names */ }
+    else if (kind === 'doc') scrubDocument_(tmpId, ctx.rules);
     else if (kind === 'slides') scrubSlides_(tmpId, ctx.rules);
     else if (kind === 'sheet') scrubSheet_(tmpId, ctx.rules);
     const outName = nextOutName_(code, '.pdf', ctx.outFolder);

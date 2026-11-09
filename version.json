@@ -1,7 +1,7 @@
 {
-  "version": 27,
-  "date": "2026-11-04",
-  "notes": "Projects and assignments only: paper tests and quizzes are turned off (no scan upload, Match names, answer keys or curve). Everything for projects works as before.",
+  "version": 28,
+  "date": "2026-11-09",
+  "notes": "Check names: the tool no longer swaps names. You box each name yourself (the tool suggests boxes), mark students Checked, then Commit all checked. Nothing goes to Rowan until you commit it.",
   "scopes": [
     "https://www.googleapis.com/auth/spreadsheets",
     "https://www.googleapis.com/auth/drive",
