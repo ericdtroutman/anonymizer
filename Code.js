@@ -61,6 +61,25 @@
  *  is (the tool fills in the names it could read). The name area is painted
  *  white and the page saved as a flat picture, so the name is really gone.
  *  A test where a name still shows up is held back, NOT sent to Claude.
+ * Version 29 (2026-11-12): faster.
+ *  - Check names: "Checked, next student" moves on right away and saves in
+ *    the background (a save that doesn't go through puts that student back
+ *    on the not-checked list and says so at the top). Each save is quicker.
+ *  - Commit all checked: every file is planned in one step and finished in
+ *    groups, so several really do save at the same time.
+ *  - Get projects from Canvas: when new work comes in, it goes straight on to
+ *    getting the files ready, and the result has a "Check names now" button.
+ *  - Send to Canvas: what Canvas has is read once (not again after you say
+ *    Yes), and grades go 10 at a time. Bring in Rowan's grades writes once.
+ *  - The home page reads each Sheet in one request (with the old way as a
+ *    backup) and skips the paper test tabs.
+ *  - Finish deletes rows in blocks instead of one at a time, and puts the
+ *    Results tab's name formulas back if they were deleted.
+ *  - Temporary copies made while turning files into PDFs (they have names in
+ *    them) are deleted for good right away, not left in the Trash 30 days.
+ *  - Committed and covered PDFs no longer carry the code in their hidden file
+ *    info, so moving a file to another student can't leave the old code in it.
+ *  - A hidden "Timing" tab notes how long each button took (seconds only).
  * Version 28 (2026-11-09): you box the names yourself. The tool no longer
  *  tries to find and swap names inside each file (slow, and it missed some).
  *  Cleaning now just turns each submission into a PDF named by its code and
@@ -226,7 +245,7 @@
  */
 
 const APP = 'Anonymizer';
-const APP_VERSION = 28;
+const APP_VERSION = 29;
 const NAME_BOXES = true;       // Version 28: you box names in Check names; the tool doesn't swap them
 const PAPER_TESTS_OFF = true;   // Version 27: paper tests and quizzes are graded by hand, not in this tool   // Version 17: the app compares this with the newest version from Rowan
 const TAB_ROSTER = 'Roster';
@@ -1308,7 +1327,7 @@ async function buildScanPlans_(f, start, only) {
         out.addPage(p);
       }
     }
-    out.setTitle(code || 'Scanned test'); out.setAuthor(''); out.setSubject(''); out.setKeywords([]);
+    out.setTitle('');   /* version 29: no code in the hidden file info */ out.setAuthor(''); out.setSubject(''); out.setKeywords([]);
     out.setCreator('Student Work Anonymizer'); out.setProducer('Student Work Anonymizer');
     const bytes = await out.save();
     const target = hold ? folderByName_(doneFolder, HELD_FOLDER) : outFolder;
@@ -1976,6 +1995,7 @@ function pullSubmissions_(ui, asg) {
     if (newRows.length) pulls.getRange(pulls.getLastRow() + 1, 1, newRows.length, 4).setValues(newRows);
   }
   ss_().getSheetByName(TAB_CANVAS).getRange(asg.row, 5).setValue(new Date());
+  WEB_EXTRA = { pulled: students, run: asg.name, more: stopped };   // version 29: the app goes straight on to getting these ready
 
   ui.alert('Pulled from Canvas: ' + asg.name,
     students + ' student(s), ' + files + ' file(s) are in "1 Inbox/' + asg.name + '".' +
@@ -2085,6 +2105,9 @@ function bringInClaudeGrades_() {
   const rowOf = {};
   data.slice(1).forEach((r, i) => { if (r[0]) rowOf[String(r[0]).trim()] = i + 2; });
   let changed = 0;
+  // Version 29: column A is read once (not once per new grade), and new grades go in one write
+  const colA = res.getRange('A:A').getValues().map(x => x[0]);
+  const fresh = [];
   rows.forEach(r => {
     const code = String(r[1]).trim(), score = r[2], fb = String(r[3] || '');
     const at = rowOf[code];
@@ -2092,14 +2115,24 @@ function bringInClaudeGrades_() {
       const cur = data[at - 1];
       if (String(cur[1]) !== String(score) || String(cur[2]) !== fb) { res.getRange(at, 2, 1, 2).setValues([[score, fb]]); changed++; }
     } else {
-      let next = 2;
-      const colA = res.getRange('A:A').getValues();
-      while (next <= colA.length && colA[next - 1][0] !== '') next++;
-      res.getRange(next, 1, 1, 3).setValues([[code, score, fb]]);
-      rowOf[code] = next;
+      fresh.push([code, score, fb]);
+      rowOf[code] = -1;
       changed++;
     }
   });
+  if (fresh.length) {
+    let next = 2;
+    while (next <= colA.length && colA[next - 1] !== '') next++;
+    let roomy = true;
+    for (let k = next; k < next + fresh.length; k++) if (k <= colA.length && colA[k - 1] !== '') roomy = false;
+    if (roomy) res.getRange(next, 1, fresh.length, 3).setValues(fresh);
+    else fresh.forEach(row => {   // a gap in the middle of the tab: fill the gaps one by one, as before
+      while (next <= colA.length && colA[next - 1] !== '') next++;
+      res.getRange(next, 1, 1, 3).setValues([row]);
+      if (next <= colA.length) colA[next - 1] = row[0]; else colA.push(row[0]);
+      next++;
+    });
+  }
   return changed;
 }
 
@@ -2123,6 +2156,7 @@ function sendGradesToCanvas() {
 function sendGradesFor_(asg) {
   const ui = ui_();
   if (!asg) return;
+  const t0 = Date.now();
   bringInClaudeGrades_();
 
   // Version 10: answers Rowan flagged that are still waiting for you
@@ -2170,9 +2204,12 @@ function sendGradesFor_(asg) {
 
   // Version 9: never lower a grade. Look up what Canvas has now; only send when the new score is higher
   // (or Canvas has no grade yet). Anything already equal or higher in Canvas, or excused, stays as it is.
-  let current;
+  // Version 29: in the app, saying Yes runs this again; what Canvas had a moment ago is remembered for that (90 seconds)
+  const cacheKey = 'cvs:' + asg.course + ':' + asg.assignment;
+  let current = null;
+  try { const hit = CacheService.getUserCache().get(cacheKey); if (hit) current = JSON.parse(hit); } catch (e) { current = null; }
   try {
-    current = canvasCurrentScores_(asg);
+    if (!current) current = canvasCurrentScores_(asg);
   } catch (e) {
     ui.alert('Send grades stopped', 'Could not read the grades already in Canvas, so nothing was sent (this keeps existing grades safe).\n\n' + e.message, ui.ButtonSet.OK);
     return;
@@ -2182,9 +2219,13 @@ function sendGradesFor_(asg) {
   const stamp = () => Utilities.formatDate(new Date(), tz, 'MMM d, h:mm a');
   // Record the kept ones so they aren't asked about again (a later change to that score is checked again).
   // On a send-again they were already recorded as sent, so they are left as they are.
-  if (!again) plan.keep.forEach(t => {
-    res.getRange(t.row, 6, 1, 2).setValues([['Kept Canvas grade (' + t.canvasLabel + ') ' + stamp(), t.sig]]);
-  });
+  // Version 29: columns F and G are written in one go, not one row at a time
+  const fg = data.slice(1).map(r => [r[5], r[6]]);
+  const writeFg = () => { if (fg.length) res.getRange(2, 6, fg.length, 2).setValues(fg); };
+  if (!again && plan.keep.length) {
+    plan.keep.forEach(t => { fg[t.row - 2] = ['Kept Canvas grade (' + t.canvasLabel + ') ' + stamp(), t.sig]; });
+    writeFg();
+  }
   try { res.hideColumns(7); } catch (e) { /* ignore */ }
   const keptLine = plan.keep.length
     ? (again
@@ -2201,6 +2242,7 @@ function sendGradesFor_(asg) {
       (strayLine ? '\n\n' + strayLine : ''));
     return;
   }
+  try { const text = JSON.stringify(current); if (text.length < 90000) CacheService.getUserCache().put(cacheKey, text, 90); } catch (e) { /* fine without it */ }
   const ok = ui.alert('Send to Canvas',
     (again
       ? 'These grades were sent before, but Canvas is missing ' + plan.send.length + ' of them (no grade, or a lower one) for "' + asg.name + '". Send those ' + plan.send.length + ' again now?\n\n' +
@@ -2209,22 +2251,32 @@ function sendGradesFor_(asg) {
         'These are only students with no grade yet or a lower one. Canvas grades are never lowered.') +
     (keptLine ? '\n\n' + keptLine : ''), ui.ButtonSet.YES_NO);
   if (ok !== ui.Button.YES) return;
+  try { CacheService.getUserCache().remove(cacheKey); } catch (e) { /* ignore */ }
 
+  // Version 29: 10 grades at a time instead of one after another
   let sent = 0;
   const errors = [];
-  plan.send.forEach(t => {
-    try {
-      const payload = { 'submission[posted_grade]': String(t.score) };
-      if (needsComment_(t, current[String(t.canvasId)])) payload['comment[text_comment]'] = t.fb;
-      canvasFetch_('/api/v1/courses/' + asg.course + '/assignments/' + asg.assignment + '/submissions/' + t.canvasId,
-        { method: 'put', payload: payload });
-      res.getRange(t.row, 6, 1, 2).setValues([['Sent ' + stamp(), t.sig]]);
-      sent++;
-    } catch (e) {
-      errors.push(res.getRange(t.row, 1).getValue() + ': ' + e.message);
-    }
+  const s = canvasSettings_();
+  const reqs = plan.send.map(t => {
+    const payload = { 'submission[posted_grade]': String(t.score) };
+    if (needsComment_(t, current[String(t.canvasId)])) payload['comment[text_comment]'] = t.fb;
+    return { url: s.base + '/api/v1/courses/' + asg.course + '/assignments/' + asg.assignment + '/submissions/' + t.canvasId,
+             method: 'put', payload: payload, headers: { Authorization: 'Bearer ' + s.token }, muteHttpExceptions: true };
   });
+  for (let i = 0; i < reqs.length; i += 10) {
+    let resps;
+    try { resps = UrlFetchApp.fetchAll(reqs.slice(i, i + 10)); }
+    catch (e) { plan.send.slice(i, i + 10).forEach(t => errors.push(String(data[t.row - 1][0]) + ': ' + e.message)); continue; }
+    resps.forEach((r, j) => {
+      const t = plan.send[i + j];
+      const code = r.getResponseCode();
+      if (code >= 200 && code < 300) { fg[t.row - 2] = ['Sent ' + stamp(), t.sig]; sent++; }
+      else errors.push(String(data[t.row - 1][0]) + ': Canvas error ' + code + (code === 401 ? ' (the token is not valid; make a new one and connect again)' : ''));
+    });
+  }
+  writeFg();
   try { res.hideColumns(7); } catch (e) { /* ignore */ }
+  timing_('Send to Canvas', t0, asg.name, sent + ' sent');
   ui.alert(sent + ' grade(s) sent to Canvas for ' + asg.name + '.' +
     (keptLine ? '\n\n' + keptLine : '') +
     (errors.length ? '\n\nThese did not go through:\n' + errors.join('\n') : '') +
@@ -2779,36 +2831,48 @@ const TAB_BOXES = 'Name Boxes';
 const BOX_HEADERS = ['Assignment', 'File ID', 'Code', 'Goes to', 'Status', 'Boxes', 'Note', 'Held because', 'Updated'];
 const CODED_NAME_RE = /^(S-\d{4})(-\d+)?\.(pdf|png|jpe?g)$/i;
 
+let BOX_SH = null;   // version 29: found once per run
 function ensureBoxTab_() {
+  if (BOX_SH) return BOX_SH;
   const sh = ensureSheet_(TAB_BOXES, BOX_HEADERS);
   try { if (!sh.isSheetHidden()) sh.hideSheet(); } catch (e) { /* ignore */ }
+  BOX_SH = sh;
   return sh;
 }
 
 /** This assignment's private Check names folder (made if missing). */
 function stagingFolder_(run) { return folderByName_(folderByName_(folders_().done, run), CHECK_FOLDER); }
 
-/** A file waiting in this assignment's Check names folder, or an error. */
+/**
+ * A file waiting in this assignment's Check names folder, or an error.
+ * Version 29: once a Check names folder has been checked the long way (its name, its assignment folder, and
+ * that it sits in Processed originals), its id is remembered, so later checks only compare one parent's id.
+ */
 function stagedFile_(run, fileId) {
   run = String(run || '');
   const file = DriveApp.getFileById(String(fileId));
   if (file.isTrashed()) throw new Error('That file is gone. Close Check names and open it again.');
   if (!CODED_NAME_RE.test(file.getName())) throw new Error('That is not a coded file.');
-  const doneId = folders_().done.getId();
-  let ok = false;
+  const props = PropertiesService.getDocumentProperties();
+  const known = props.getProperty('CHKF::' + run);
+  const parents = [];
   const p = file.getParents();
-  while (p.hasNext()) {
-    const fo = p.next();
-    if (fo.getName() !== CHECK_FOLDER) continue;
+  while (p.hasNext()) parents.push(p.next());
+  if (known && parents.some(fo => fo.getId() === known)) return file;
+  const doneId = folders_().done.getId();
+  let ok = '';
+  parents.forEach(fo => {
+    if (ok || fo.getName() !== CHECK_FOLDER) return;
     const gp = fo.getParents();
     while (gp.hasNext()) {
       const g = gp.next();
       if (g.getName() !== run) continue;
       const g2 = g.getParents();
-      while (g2.hasNext()) if (g2.next().getId() === doneId) ok = true;
+      while (g2.hasNext()) if (g2.next().getId() === doneId) ok = fo.getId();
     }
-  }
+  });
   if (!ok) throw new Error('That file is not waiting in Check names for "' + run + '".');
+  try { props.setProperty('CHKF::' + run, ok); } catch (e) { /* fine without it */ }
   return file;
 }
 
@@ -2863,21 +2927,27 @@ function nameTerms_(roster) {
 /** Everything the Check names page needs. Runs in your school account; names show only to you. Through rpc. */
 function checkData(run) {
   run = String(run || '');
+  const t0 = Date.now();
   const folder = stagingFolder_(run);
+  try { PropertiesService.getDocumentProperties().setProperty('CHKF::' + run, folder.getId()); } catch (e) { /* fine without it */ }   // version 29
   const rows = boxRows_(run);
   const files = [];
-  const it = folder.getFiles();
-  while (it.hasNext()) {
-    const fl = it.next();
-    if (fl.isTrashed()) continue;
-    const m = fl.getName().match(CODED_NAME_RE);
-    if (!m) continue;
-    const r = rows[fl.getId()] || {};
+  let listed = null;
+  try { listed = driveFilesIn_(folder.getId()); } catch (e) { listed = null; }   // version 29: one request for every file's details
+  if (!listed) {
+    listed = [];
+    const it = folder.getFiles();
+    while (it.hasNext()) { const fl = it.next(); if (!fl.isTrashed()) listed.push({ id: fl.getId(), name: fl.getName(), mime: fl.getMimeType(), size: fl.getSize() }); }
+  }
+  listed.forEach(fl => {
+    const m = fl.name.match(CODED_NAME_RE);
+    if (!m) return;
+    const r = rows[fl.id] || {};
     let saved = null;
     try { saved = r.boxes ? JSON.parse(r.boxes) : null; } catch (e) { saved = null; }
-    files.push({ id: fl.getId(), code: m[1].toUpperCase(), name: fl.getName(), mime: fl.getMimeType(), size: fl.getSize(),
+    files.push({ id: fl.id, code: m[1].toUpperCase(), name: fl.name, mime: fl.mime, size: fl.size,
       status: r.status || '', saved: saved, note: r.note || '', held: r.held || '', late: r.goes === 'Added' });
-  }
+  });
   const names = {}, unmatched = {};
   ss_().getSheetByName(TAB_KEY).getDataRange().getValues().slice(1).forEach(r => {
     if (String(r[0]) !== run) return;
@@ -2885,6 +2955,7 @@ function checkData(run) {
     else if (String(r[2]).trim()) names[String(r[1])] = String(r[2]).trim();
   });
   const roster = readRoster_();
+  timing_('Check names: open', t0, run, files.length + ' file(s)');
   return {
     run: run, files: files, names: names, unmatched: unmatched, terms: nameTerms_(roster),
     students: roster.slice().sort((a, b) => a.raw.localeCompare(b.raw)).map(s => ({ id: s.id, label: s.raw }))
@@ -2897,24 +2968,25 @@ function checkSave(run, fileId, boxesJson, status) {
   status = String(status || '');
   if (['', 'checked', 'held'].indexOf(status) < 0) return { ok: false, error: 'Unknown status.' };
   try { JSON.parse(String(boxesJson || '{}')); } catch (e) { return { ok: false, error: 'The boxes did not save. Try again.' }; }
+  const t0 = Date.now();
+  const file = stagedFile_(run, fileId);   // version 29: checked before taking the lock
+  const code = file.getName().match(CODED_NAME_RE)[1].toUpperCase();
   const lock = LockService.getScriptLock();
   lock.waitLock(20000);
   try {
-    const file = stagedFile_(run, fileId);
-    const code = file.getName().match(CODED_NAME_RE)[1].toUpperCase();
     const sh = ensureBoxTab_();
     const r = boxRows_(run)[file.getId()];
-    if (r) {
-      sh.getRange(r.row, 3).setValue(code);
-      sh.getRange(r.row, 5, 1, 5).setValues([[status, String(boxesJson || ''), r.note, status === 'checked' ? '' : r.held, new Date()]]);
+    if (r) {   // version 29: one write instead of two
+      sh.getRange(r.row, 3, 1, 7).setValues([[code, r.goes, status, String(boxesJson || ''), r.note, status === 'checked' ? '' : r.held, new Date()]]);
     } else {
       const late = hasWork_(folderByName_(folders_().ready, run));
       sh.appendRow([run, file.getId(), code, late ? 'Added' : 'Ready', status, String(boxesJson || ''), '', '', new Date()]);
     }
-    return { ok: true };
   } finally {
     lock.releaseLock();
   }
+  timing_(status === 'checked' ? 'Check names: Checked' : 'Check names: save boxes', t0, run, '');
+  return { ok: true };
 }
 
 /** One waiting file, for the page (when the browser can't get it from Drive itself). Through rpc. */
@@ -3026,6 +3098,122 @@ function commitDone(run, fileId, newId, flat, all) {
   }
 }
 
+/**
+ * Version 29: the staged files of this assignment that can be trusted without checking each one the long way:
+ * { fileId: name } for files in the remembered Check names folder (one Drive request), or null if none is remembered.
+ */
+function stagedIndex_(run) {
+  const known = PropertiesService.getDocumentProperties().getProperty('CHKF::' + run);
+  if (!known) return null;
+  try {
+    const out = {};
+    driveKids_([known]).forEach(x => { if (!x.folder && CODED_NAME_RE.test(x.name)) out[x.id] = x.name; });
+    return out;
+  } catch (e) { return null; }
+}
+
+/** Version 29: a staged file's id and name, from the index when it's there (fast) or the long check. */
+function stagedInfo_(run, fileId, index) {
+  fileId = String(fileId);
+  if (index && index[fileId]) return { id: fileId, name: index[fileId] };
+  const f = stagedFile_(run, fileId);
+  return { id: f.getId(), name: f.getName() };
+}
+
+/**
+ * Version 29: where EVERY checked file goes, in one step: one lock, the folders and the Name Boxes tab read once,
+ * names handed out held for 15 minutes (as commitTarget does). Returns { ok, items: [{ fileId, ok, folderId, name, code, error }] }.
+ * Through rpc.
+ */
+function commitPlan(run, fileIds) {
+  run = String(run || '');
+  const t0 = Date.now();
+  const lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    const rows = boxRows_(run);
+    const index = stagedIndex_(run);
+    const main = folderByName_(folders_().ready, run);
+    const today = Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'yyyy-MM-dd');
+    let added = null;
+    const cache = CacheService.getScriptCache();
+    const names = {};
+    const namesIn = id => {
+      if (!names[id]) { const s = {}; driveKids_([id]).forEach(x => { if (!x.folder) s[x.name] = true; }); names[id] = s; }
+      return names[id];
+    };
+    const items = (fileIds || []).map(id => {
+      try {
+        const info = stagedInfo_(run, id, index);
+        const code = info.name.match(CODED_NAME_RE)[1].toUpperCase();
+        const r = rows[info.id];
+        if (!r || r.status !== 'checked') return { fileId: String(id), ok: false, error: 'Mark this student Checked first.' };
+        const target = r.goes === 'Added' ? (added || (added = folderByName_(main, 'Added ' + today + ' (send these)'))) : main;
+        const tid = target.getId();
+        const have = namesIn(tid);
+        let name = code + '.pdf', n = 2;
+        while (have[name] || cache.get('resv:' + tid + ':' + name)) name = code + '-' + (n++) + '.pdf';
+        have[name] = true;
+        cache.put('resv:' + tid + ':' + name, '1', 900);
+        return { fileId: String(id), ok: true, folderId: tid, name: name, code: code };
+      } catch (e) {
+        return { fileId: String(id), ok: false, error: (e && e.message) ? e.message : String(e) };
+      }
+    });
+    timing_('Commit: plan', t0, run, items.length + ' file(s)');
+    return { ok: true, items: items };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/**
+ * Version 29: several clean files are saved: check each new file is a coded name in this assignment's Ready
+ * folder, delete each private copy (it has names) for good, and remove their Name Boxes rows and write the Log
+ * in one go. items: [{ fileId, newId, flat, all }]. Returns { ok, results: [{ fileId, ok, error }] }. Through rpc.
+ */
+function commitDoneMany(run, items) {
+  run = String(run || '');
+  const t0 = Date.now();
+  const lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    const main = folderByName_(folders_().ready, run);
+    const allowed = {};
+    allowed[main.getId()] = true;
+    driveKids_([main.getId()]).forEach(x => { if (x.folder) allowed[x.id] = true; });
+    const index = stagedIndex_(run);
+    const rows = boxRows_(run);
+    const dropRows = [], logRows = [];
+    const results = (items || []).map(it => {
+      try {
+        const info = stagedInfo_(run, it.fileId, index);
+        const nf = DriveApp.getFileById(String(it.newId));
+        const nm = nf.getName();
+        if (!/^S-\d{4}(-\d+)?\.pdf$/.test(nm)) return { fileId: String(it.fileId), ok: false, error: 'The saved file has the wrong name.' };
+        let ok = false;
+        const p = nf.getParents();
+        while (p.hasNext()) if (allowed[p.next().getId()]) ok = true;
+        if (!ok) return { fileId: String(it.fileId), ok: false, error: 'The saved file is not in "2 Ready for Claude/' + run + '".' };
+        deleteForever_(info.id);
+        const r = rows[info.id];
+        if (r) dropRows.push(r.row);
+        const flat = Number(it.flat) || 0;
+        logRows.push([new Date(), run, nm.match(/^(S-\d{4})/)[1], 'Saved ' + nm + ' (names checked' + (it.all ? ', every page saved as a picture' : flat ? ', ' + flat + ' page(s) covered' : '') + ')', '']);
+        return { fileId: String(it.fileId), ok: true };
+      } catch (e) {
+        return { fileId: String(it.fileId), ok: false, error: (e && e.message) ? e.message : String(e) };
+      }
+    });
+    deleteRowNumbers_(ensureBoxTab_(), dropRows);
+    logMany_(logRows);
+    timing_('Commit: finish', t0, run, logRows.length + ' saved');
+    return { ok: true, results: results };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
 /** A name still shows: keep the file private and say why. Through rpc. */
 function commitHold(run, fileId, reason) {
   run = String(run || '');
@@ -3117,6 +3305,7 @@ const CHECK_PAGE_HTML = `
   <span class="who" id="who"></span>
   <button id="next" type="button">Next &#8594;</button>
   <span class="muted" id="count"></span>
+  <span id="saveErr" style="color:var(--red);font-weight:bold"></span>
   <span class="spacer"></span>
   <button id="commit" class="go" type="button" disabled>Commit all checked</button>
 </div>
@@ -3378,18 +3567,23 @@ function queueSave(f){
   clearTimeout(SAVES[f.id]);
   SAVES[f.id] = setTimeout(function(){ saveNow(f); }, 1200);
 }
+var CHAIN = {};   // version 29: one student's saves go one after another, each with the newest boxes and status
 function saveNow(f, status){
   clearTimeout(SAVES[f.id]); delete SAVES[f.id];
   var st = ST[f.id];
   if (status !== undefined) st.status = status;
-  var body = JSON.stringify({ b: st.boxes, n: st.notNames });
-  var p = rpc('checkSave', [RUN, f.id, body, st.status === 'held' ? 'held' : (st.status || '')]).then(function(r){
+  var p = (CHAIN[f.id] || Promise.resolve()).catch(function(){}).then(function(){
+    var body = JSON.stringify({ b: st.boxes, n: st.notNames });
+    return rpc('checkSave', [RUN, f.id, body, st.status === 'held' ? 'held' : (st.status || '')]);
+  }).then(function(r){
     if (r && r.ok === false) throw new Error(r.error);
     return r;
   });
+  CHAIN[f.id] = p;
   PENDING[f.id] = p.catch(function(){});
   return p;
 }
+function saveErr(t){ var m = $('saveErr'); if (m) m.textContent = t || ''; }
 function flushSaves(){
   Object.keys(SAVES).forEach(function(id){ var f = files.filter(function(x){ return x.id === id; })[0]; if (f) saveNow(f); });
   return Promise.all(Object.keys(PENDING).map(function(k){ return PENDING[k]; }));
@@ -3430,16 +3624,29 @@ function side(f){
   var msg = el('div', 'msg'); msg.id = 'msg'; s.appendChild(msg);
 }
 function say(t, bad){ var m = $('msg'); if (m) { m.className = 'msg' + (bad ? ' err' : ''); m.textContent = t; } }
+/*
+ * Version 29: moves on right away; the save happens in the background. If it doesn't go through, that student
+ * goes back to "not checked" and the top bar says so. Waits only while the pages (and the tool's suggested
+ * boxes) are still loading, so no suggested box is ever skipped.
+ */
 function markChecked(f){
   var st = ST[f.id];
   if (statusOf(f) === 'checked') { goNext(); return; }
-  var b = $('okBtn'); if (b) { b.disabled = true; b.textContent = 'Saving...'; }
-  (st.ready || Promise.resolve()).then(function(){ return saveNow(f, 'checked'); }).then(function(){
+  var go = function(){
     st.held = '';
+    saveNow(f, 'checked').then(function(){ saveErr(''); }).catch(function(e){
+      if (st.status === 'checked') st.status = '';
+      var cur = shown[at] ? shown[at].id : null;
+      build(cur);
+      saveErr(nameOf(f.code) + ' was not marked Checked (' + errText(e) + '). Open them and press Checked again.');
+    });
     counts();
     if ($('filter').value === 'todo') { build(); }   // this student drops off the "not checked" list
     else { goNext(); }
-  }).catch(function(e){ if (b) { b.disabled = false; b.textContent = 'Checked ✓  Next student'; } say(errText(e), true); });
+  };
+  if (st.seen) return go();
+  var b = $('okBtn'); if (b) { b.disabled = true; b.textContent = 'Loading the pages...'; }
+  (st.ready || Promise.resolve()).then(go);
 }
 function goNext(){ if (at < shown.length - 1) { at++; show(); } else { build(); } }
 
@@ -3477,7 +3684,7 @@ function flatPage(doc, num, boxes){
   });
 }
 function blankInfo(out, code){
-  out.setTitle(code); out.setAuthor(''); out.setSubject(''); out.setKeywords([]);
+  out.setTitle('');   /* version 29: no code in the hidden file info, so moving a file can't leave an old code in it */ out.setAuthor(''); out.setSubject(''); out.setKeywords([]);
   out.setCreator('Student Work Anonymizer'); out.setProducer('Student Work Anonymizer');
   return out;
 }
@@ -3559,8 +3766,12 @@ function slowUpload(folderId, name, bytes){
     return next();
   });
 }
-/* One student: check the words again, build the clean file, save it, tell the tool. Returns 'saved' or 'held'. */
-function commitOne(f){
+/*
+ * One student: check the words again, build the clean file, save it. Returns 'held', or (version 29)
+ * { fileId, newId, flat, all } for the tool to finish together with others. plan = where it goes (from commitPlan);
+ * without one it asks the tool the version 28 way.
+ */
+function commitOne(f, plan){
   var st = ST[f.id], byPage = {};
   st.boxes.forEach(function(b){ (byPage[b.p] = byPage[b.p] || []).push(b); });
   return getBytes(f).then(function(bytes){
@@ -3579,12 +3790,12 @@ function commitOne(f){
     });
   }).then(function(r){
     if (r.held) return rpc('commitHold', [RUN, f.id, r.held]).then(function(){ st.status = 'held'; st.held = r.held; return 'held'; });
-    return rpc('commitTarget', [RUN, f.id]).then(function(t){
+    return (plan ? Promise.resolve(plan) : rpc('commitTarget', [RUN, f.id])).then(function(t){
       if (!t || !t.ok) throw new Error((t && t.error) || 'No place to save it.');
       return upload(t.folderId, t.name, r.bytes).then(function(newId){
-        return rpc('commitDone', [RUN, f.id, newId, r.flat, !!r.all]);
+        return { fileId: f.id, newId: newId, flat: r.flat, all: !!r.all };
       });
-    }).then(function(d){ if (!d || !d.ok) throw new Error((d && d.error) || 'Not saved.'); delete FILES[f.id]; return 'saved'; });
+    });
   });
 }
 function queue(jobs, n){ var i = 0; function next(){ if (i >= jobs.length) return Promise.resolve(); var j = jobs[i++]; return j().then(next, next); } var w = []; for (var k = 0; k < (n || 3); k++) w.push(next()); return Promise.all(w); }
@@ -3607,12 +3818,38 @@ $('commit').onclick = function(){
     var bar = el('div', 'bar'); var fill = el('i'); bar.appendChild(fill); d2.appendChild(bar);
     var line = el('p', '', 'Getting ready...'); d2.appendChild(line);
     var saved = 0, held = [], failed = [], doneN = 0;
+    var byId = {}; todo.forEach(function(f){ byId[f.id] = f; });
+    function tick(){ doneN++; fill.style.width = (95 * doneN / todo.length) + '%'; line.textContent = doneN + ' of ' + todo.length + ' done...'; }
+    /* Version 29: plan every file in one step, then finish the saved ones in groups of 5 (one stop each) while the rest upload */
+    var plan = null, waiting = [], finishing = Promise.resolve();
+    function finishSome(all){
+      if (!waiting.length || (!all && waiting.length < 5)) return finishing;
+      var batch = waiting.splice(0, waiting.length);
+      finishing = finishing.then(function(){
+        var job = plan ? rpc('commitDoneMany', [RUN, batch]).then(function(res){ return (res && res.results) || []; })
+          : Promise.all(batch.map(function(b){   // backup: the version 28 way, one at a time
+              return rpc('commitDone', [RUN, b.fileId, b.newId, b.flat, b.all]).then(function(d){ return { fileId: b.fileId, ok: !!(d && d.ok), error: d && d.error }; },
+                function(e){ return { fileId: b.fileId, ok: false, error: errText(e) }; });
+            }));
+        return job.then(function(results){
+          var seen = {};
+          results.forEach(function(x){ seen[x.fileId] = true; if (x.ok) { saved++; delete FILES[x.fileId]; } else failed.push({ f: byId[x.fileId], e: x.error || 'Not saved.' }); });
+          batch.forEach(function(b){ if (!seen[b.fileId]) failed.push({ f: byId[b.fileId], e: 'Not saved.' }); });
+        }).catch(function(e){ batch.forEach(function(b){ failed.push({ f: byId[b.fileId], e: errText(e) }); }); });
+      });
+      return finishing;
+    }
     flushSaves().then(function(){
+      line.textContent = 'Planning where each file goes...';
+      return rpc('commitPlan', [RUN, todo.map(function(f){ return f.id; })]).then(function(p){ if (p && p.ok) plan = {}; ((p && p.items) || []).forEach(function(x){ if (plan) plan[x.fileId] = x; }); }, function(){ plan = null; });
+    }).then(function(){
       return queue(todo.map(function(f){ return function(){
-        return commitOne(f).then(function(r){ if (r === 'saved') saved++; else held.push(f); })
+        var pl = plan ? plan[f.id] : null;
+        if (plan && (!pl || !pl.ok)) { failed.push({ f: f, e: (pl && pl.error) || 'No place to save it.' }); tick(); return Promise.resolve(); }
+        return commitOne(f, pl).then(function(r){ if (r === 'held') held.push(f); else { waiting.push(r); finishSome(false); } })
           .catch(function(e){ failed.push({ f: f, e: errText(e) }); })
-          .then(function(){ doneN++; fill.style.width = (100 * doneN / todo.length) + '%'; line.textContent = doneN + ' of ' + todo.length + ' done...'; });
-      }; }), 3);
+          .then(tick);
+      }; }), 3).then(function(){ line.textContent = 'Finishing up...'; return finishSome(true); });
     }).then(function(){
       var d3 = openDialog('Done');
       d3.appendChild(el('p', '', saved + ' sent to “2 Ready for Claude.”' + (saved ? ' Tell Rowan “grade.”' : '')));
@@ -3698,15 +3935,19 @@ function webUi_(yesCount) {
 /** Runs one job with the web stand-in. Returns { ok, text, confirm } for the page. */
 function withWebUi_(yesCount, job) {
   WEB_UI = webUi_(yesCount);
+  WEB_EXTRA = null;
   try {
     job();
-    return { ok: true, text: WEB_UI.msgs.join('\n\n'), confirm: WEB_UI.asked };
+    return { ok: true, text: WEB_UI.msgs.join('\n\n'), confirm: WEB_UI.asked, extra: WEB_EXTRA };
   } catch (e) {
     return { ok: false, error: (e && e.message) ? e.message : String(e) };
   } finally {
     WEB_UI = null;
+    WEB_EXTRA = null;
   }
 }
+/** Version 29: facts a job hands back to the page beside its message (codes and counts only), e.g. { pulled, run }. */
+let WEB_EXTRA = null;
 
 function doGet() {
   // Version 17: the page starts with what it showed last time (codes and counts only), then refreshes
@@ -3778,33 +4019,63 @@ function driveKids_(parentIds) {
   return out;
 }
 
+/** Version 29: the files (not folders) in one folder, with type and size, in one Drive request: [{ id, name, mime, size }]. */
+function driveFilesIn_(folderId) {
+  const out = [];
+  const v3 = !!Drive.Files.create;
+  const q = "'" + folderId + "' in parents and trashed = false and mimeType != 'application/vnd.google-apps.folder'";
+  let token = '';
+  do {
+    const opt = v3 ? { q: q, pageSize: 1000, fields: 'nextPageToken,files(id,name,mimeType,size)' }
+                   : { q: q, maxResults: 1000, fields: 'nextPageToken,items(id,title,mimeType,fileSize)' };
+    if (token) opt.pageToken = token;
+    const r = Drive.Files.list(opt);
+    (r.files || r.items || []).forEach(x => out.push({ id: x.id, name: String(x.name || x.title || ''), mime: x.mimeType, size: Number(x.size || x.fileSize || 0) }));
+    token = r.nextPageToken || '';
+  } while (token);
+  return out;
+}
+
 /** Every assignment with where it stands (codes and counts only). Version 17: fast version, with the old one as a backup. */
 function webStatus() {
+  const t0 = Date.now();
   let out;
   try { out = webStatusFast_(); }
   catch (e) { out = webStatusSlow_(); out.slowNote = e.message; }
   out.version = APP_VERSION;
+  timing_('Home page status', t0, '', out.slowNote ? 'backup way: ' + String(out.slowNote).slice(0, 120) : (out.tabsNote || ''));
+  delete out.tabsNote;
   try { const t = JSON.stringify(out); if (t.length < 95000) CacheService.getUserCache().put('status', t, 21600); } catch (e) { /* ignore */ }
   return out;
 }
 
 function webStatusFast_() {
   const props = PropertiesService.getDocumentProperties();
-  const READY = props.getProperty('READY'), INBOX = props.getProperty('INBOX'), DONE = props.getProperty('DONE');
+  const allProps = props.getProperties();   // version 29: every setting in one read
+  const READY = allProps.READY, INBOX = allProps.INBOX, DONE = allProps.DONE;
   if (!READY || !INBOX || !DONE) throw new Error('Folders not found. Run Anonymizer > Set up first.');
   const folderUrl = id => 'https://drive.google.com/drive/folders/' + id;
   const fileUrl = id => 'https://drive.google.com/file/d/' + id + '/view';
+  const sheetUrl = id => 'https://docs.google.com/spreadsheets/d/' + id + '/edit';
   let canvas = false;
   try { canvasSettings_(); canvas = true; } catch (e) { canvas = false; }
 
-  // Sheets: each tab read once
-  const key = ss_().getSheetByName(TAB_KEY).getDataRange().getValues().slice(1);
+  // Drive: three levels, a few requests in all (version 29: level 1 first, since it also finds the Grades Sheet)
+  const L1 = driveKids_([READY, INBOX, DONE]);
+
+  // Sheets: version 29 reads each Sheet's tabs in one request (readTabs_), with the old way as its backup
+  const sheetId = mySheetId_();
+  const mine = readTabs_(sheetId, [TAB_KEY, TAB_RESULTS, TAB_CANVAS, TAB_LOG, TAB_BOXES].concat(PAPER_TESTS_OFF ? [] : [TAB_SCANS, TAB_PLAN]));
+  const cgFile = L1.filter(x => !x.folder && x.name === CLAUDE_SHEET_NAME && x.parents.indexOf(READY) > -1)[0];
+  let cgId = cgFile ? cgFile.id : '';
+  if (!cgId) { const b = claudeGradesBook_(); cgId = b ? b.getId() : ''; }
+  const cg = cgId ? readTabs_(cgId, [FIRST_TAB, REVIEW_TAB]) : { tabs: {}, way: '' };
+  const tab = (t, name) => (t.tabs[name] || []).slice(1);
+  const key = tab(mine, TAB_KEY);
   const pastNames = [], onKey = {};
   key.slice().reverse().forEach(r => { const a = String(r[0] || '').trim(); if (a && !onKey[a]) { onKey[a] = true; pastNames.push(a); } });
-  const scanSh = ss_().getSheetByName(TAB_SCANS);
-  const scanRows = scanSh ? scanSh.getDataRange().getValues().slice(1) : [];
-  const plan = ss_().getSheetByName(TAB_PLAN);
-  const planRows = plan ? plan.getDataRange().getValues().slice(1) : [];
+  const scanRows = tab(mine, TAB_SCANS);
+  const planRows = tab(mine, TAB_PLAN);
   const planned = {}, toBuild = {};
   planRows.forEach(r => {
     if (r[6] === 'Ready to save') toBuild[r[0]] = (toBuild[r[0]] || 0) + 1;
@@ -3814,9 +4085,7 @@ function webStatusFast_() {
   scanRows.forEach(r => { if (r[0] && !planned[r[0] + '|' + String(r[1])]) toMatch[r[0]] = (toMatch[r[0]] || 0) + 1; });
 
   const graded = {}, sig = {}, testRows = {}, curvedRows = {};
-  const book = claudeGradesBook_();
-  const grades = book ? book.getSheets()[0] : null;
-  if (grades) grades.getDataRange().getValues().slice(1).forEach(r => {
+  tab(cg, FIRST_TAB).forEach(r => {
     const code = String(r[1]).trim();
     if (!code || r[2] === '') return;
     const run = String(r[0]).trim();
@@ -3826,23 +4095,16 @@ function webStatusFast_() {
     if (String(r[6] || '').trim() === CURVE_LABEL) curvedRows[run] = (curvedRows[run] || 0) + 1;
   });
   const sentSig = {};
-  const res = ss_().getSheetByName(TAB_RESULTS);
-  if (res) res.getDataRange().getValues().slice(1).forEach(r => { if (r[0]) sentSig[String(r[0]).trim()] = String(r[6] || ''); });
+  tab(mine, TAB_RESULTS).forEach(r => { if (r[0]) sentSig[String(r[0]).trim()] = String(r[6] || ''); });
   const waitingReview = {};
-  try {
-    const rv = book ? book.getSheetByName(REVIEW_TAB) : null;
-    if (rv) rv.getDataRange().getValues().slice(1).forEach(r => { if (String(r[1]).trim() && String(r[9]).trim() === '') waitingReview[String(r[0]).trim()] = (waitingReview[String(r[0]).trim()] || 0) + 1; });
-  } catch (e) { /* no Review tab yet */ }
+  tab(cg, REVIEW_TAB).forEach(r => { if (String(r[1]).trim() && String(r[9]).trim() === '') waitingReview[String(r[0]).trim()] = (waitingReview[String(r[0]).trim()] || 0) + 1; });
   const saved = {};
-  const canvasTab = ss_().getSheetByName(TAB_CANVAS);
-  if (canvasTab) canvasTab.getDataRange().getValues().slice(1).forEach(r => { if (r[0] && r[3] !== '') saved[String(r[0])] = 'saved:' + String(r[3]); });
-  const logSh = ss_().getSheetByName(TAB_LOG);
-  const logRows = logSh ? logSh.getDataRange().getValues().slice(1) : [];
+  tab(mine, TAB_CANVAS).forEach(r => { if (r[0] && r[3] !== '') saved[String(r[0])] = 'saved:' + String(r[3]); });
+  const logRows = tab(mine, TAB_LOG);
   const unmatchedCount = {};
   key.forEach(r => { if (/^UNMATCHED: /.test(String(r[2]))) unmatchedCount[String(r[0])] = (unmatchedCount[String(r[0])] || 0) + 1; });
+  const dismissedIn = run => { const d = {}; String(allProps['CHK::' + run] || '').split('\n').forEach(x => { if (x) d[x] = true; }); return d; };
 
-  // Drive: three levels, a few requests in all
-  const L1 = driveKids_([READY, INBOX, DONE]);
   const under = (list, parentId) => list.filter(x => x.parents.indexOf(parentId) > -1);
   const byName = list => { const m = {}; list.forEach(x => { (m[x.name] = m[x.name] || []).push(x); }); return m; };
   const readyRuns = byName(under(L1, READY).filter(x => x.folder));
@@ -3855,7 +4117,7 @@ function webStatusFast_() {
   Object.keys(doneRuns).forEach(n => doneRuns[n].forEach(fo => under(L2, fo.id).filter(x => x.folder && (x.name === HELD_FOLDER || x.name === CHECK_FOLDER)).forEach(x => level3Parents.push(x.id))));
   const L3 = level3Parents.length ? driveKids_(level3Parents) : [];
   const boxStatus = {};   // version 28
-  try { const bs = ss_().getSheetByName(TAB_BOXES); if (bs) bs.getDataRange().getValues().slice(1).forEach(r => { if (r[1]) boxStatus[String(r[1])] = String(r[4] || ''); }); } catch (e) { /* none yet */ }
+  tab(mine, TAB_BOXES).forEach(r => { if (r[1]) boxStatus[String(r[1])] = String(r[4] || ''); });
   const filesUnder = (folders, all) => { let n = []; (folders || []).forEach(fo => { n = n.concat(under(all, fo.id).filter(x => !x.folder)); }); return n; };
 
   const names = [];
@@ -3900,7 +4162,7 @@ function webStatusFast_() {
       extraFiles: codedFiles - students,
       toGrade: Object.keys(codes).filter(c => !gradedSet[c]).length,
       onKey: !!onKey[run],
-      checks: checksFor_(run, logRows, dismissedFor_(run)).filter(c => c.kind === 'missing' || !gradedSet[c.code]).length + (unmatchedCount[run] || 0),
+      checks: checksFor_(run, logRows, dismissedIn(run)).filter(c => c.kind === 'missing' || !gradedSet[c.code]).length + (unmatchedCount[run] || 0),
       held: heldList.length,
       graded: g.length,
       tests: testRows[run] || 0,
@@ -3927,11 +4189,63 @@ function webStatusFast_() {
   let auto = false;
   try { auto = autoRunIsOn_(); } catch (e) { auto = false; }
   return {
-    canvas: canvas, canvasBase: props.getProperty('CANVAS_BASE') || '', autoRun: auto,
+    canvas: canvas, canvasBase: allProps.CANVAS_BASE || '', autoRun: auto,
     looseFiles: looseFiles,
-    links: { sheet: ss_().getUrl(), inbox: folderUrl(INBOX), ready: folderUrl(READY), done: folderUrl(DONE), grades: book ? book.getUrl() : '' },
-    assignments: list
+    links: { sheet: sheetUrl(sheetId), inbox: folderUrl(INBOX), ready: folderUrl(READY), done: folderUrl(DONE), grades: cgId ? sheetUrl(cgId) : '' },
+    assignments: list,
+    tabsNote: mine.way === 'one request' && (!cgId || cg.way === 'one request') ? '' : 'Sheets read the old way: ' + (mine.note || cg.note || '')
   };
+}
+
+/* ---------- version 29: reading a Sheet's tabs in one request ---------- */
+const FIRST_TAB = '@first';   // stands for a Sheet's first tab, whatever it is called (the Grades Sheet's is "Untitled")
+
+/** This Sheet's id without opening it (the starter saves it whenever the Sheet opens). */
+function mySheetId_() {
+  const id = PropertiesService.getScriptProperties().getProperty('SHEET_ID');
+  return id || ss_().getId();
+}
+
+/**
+ * The rows (header included) of several tabs of one Sheet: { tabs: { name: rows }, way, note }. A missing tab gives [].
+ * One request to the Sheets service for the tab names and one for all the rows, using the access the tool already
+ * has. Rows come back the same shape getValues() gives (short rows padded with ''). If that doesn't work, the
+ * tabs are read the old way, one at a time.
+ */
+function readTabs_(spreadsheetId, names) {
+  try {
+    const base = 'https://sheets.googleapis.com/v4/spreadsheets/' + encodeURIComponent(spreadsheetId);
+    const auth = { Authorization: 'Bearer ' + ScriptApp.getOAuthToken() };
+    const meta = UrlFetchApp.fetch(base + '?fields=sheets.properties(title,index)', { headers: auth, muteHttpExceptions: true });
+    if (meta.getResponseCode() !== 200) throw new Error('Sheets said ' + meta.getResponseCode() + ': ' + meta.getContentText().slice(0, 160));
+    const titles = (JSON.parse(meta.getContentText()).sheets || []).map(x => x.properties).sort((a, b) => a.index - b.index).map(p => p.title);
+    const want = [];
+    names.forEach(n => { const t = n === FIRST_TAB ? titles[0] : n; if (t && titles.indexOf(t) > -1 && want.indexOf(t) < 0) want.push(t); });
+    const tabs = {};
+    names.forEach(n => { tabs[n] = []; });
+    if (want.length) {
+      const q = want.map(t => 'ranges=' + encodeURIComponent("'" + t.replace(/'/g, "''") + "'")).join('&');
+      const r = UrlFetchApp.fetch(base + '/values:batchGet?' + q + '&majorDimension=ROWS&valueRenderOption=UNFORMATTED_VALUE&dateTimeRenderOption=FORMATTED_STRING',
+        { headers: auth, muteHttpExceptions: true });
+      if (r.getResponseCode() !== 200) throw new Error('Sheets said ' + r.getResponseCode() + ': ' + r.getContentText().slice(0, 160));
+      const got = JSON.parse(r.getContentText()).valueRanges || [];
+      want.forEach((t, i) => {
+        const rows = (got[i] && got[i].values) || [];
+        const width = rows.reduce((m, row) => Math.max(m, row.length), 0);
+        const padded = rows.map(row => { const c = row.slice(); while (c.length < width) c.push(''); return c; });
+        names.forEach(n => { if ((n === FIRST_TAB ? titles[0] : n) === t) tabs[n] = padded; });
+      });
+    }
+    return { tabs: tabs, way: 'one request' };
+  } catch (e) {
+    const book = spreadsheetId === mySheetId_() ? ss_() : SpreadsheetApp.openById(spreadsheetId);
+    const tabs = {};
+    names.forEach(n => {
+      const sh = n === FIRST_TAB ? book.getSheets()[0] : book.getSheetByName(n);
+      tabs[n] = sh ? sh.getDataRange().getValues() : [];
+    });
+    return { tabs: tabs, way: 'old way', note: (e && e.message) ? e.message : String(e) };
+  }
 }
 
 /** The version 16 status (one folder at a time). Kept as a backup in case the fast one can't run. */
@@ -4047,7 +4361,12 @@ function webNameOptions() { return pastAssignments_(); }
 
 /* ---------- the buttons ---------- */
 
-function webPull(value) { return withWebUi_(0, () => pullSubmissionsFor_(resolveCanvasAssignment_(String(value)))); }
+function webPull(value) {
+  const t0 = Date.now();
+  const out = withWebUi_(0, () => pullSubmissionsFor_(resolveCanvasAssignment_(String(value))));
+  timing_('Pull from Canvas', t0, out.extra ? out.extra.run : '', out.extra ? out.extra.pulled + ' student(s)' : '');
+  return out;
+}
 function webSend(value, yesCount) { return withWebUi_(yesCount, () => sendGradesFor_(resolveCanvasAssignment_(String(value)))); }
 function webFinish(run, yesCount) {
   run = String(run || '');
@@ -4103,12 +4422,14 @@ function webUpdateRoster(links) {
  * The answer is also kept for 10 minutes under token, in case the page doesn't get it directly.
  */
 async function webProcess(token, looseRun) {
+  const t0 = Date.now();
   let out;
   try {
     out = await webProcess_(looseRun);
   } catch (e) {
     out = { ok: false, error: (e && e.message) ? e.message : String(e) };
   }
+  timing_('Get files ready', t0, '', out.more ? 'more to go' : (out.ok === false ? 'stopped' : 'done'));
   try { CacheService.getUserCache().put('web:' + token, JSON.stringify(out), 600); } catch (e) { /* ignore */ }
   return out;
 }
@@ -4494,7 +4815,7 @@ async function webCoverFile(run, fileId, pages) {
     if (!covered[1]) return { ok: false, error: 'Draw a box over the name first.' };
     await addJpg(covered[1], 0, 0);
   }
-  out.setTitle(m[1]); out.setAuthor(''); out.setSubject(''); out.setKeywords([]);
+  out.setTitle('');   /* version 29: no code in the hidden file info */ out.setAuthor(''); out.setSubject(''); out.setKeywords([]);
   out.setCreator('Student Work Anonymizer'); out.setProducer('Student Work Anonymizer');
   const bytes = await out.save();
   const parent = file.getParents().next();
@@ -5456,7 +5777,11 @@ function confirmable(title, fn, arg, yes){
 
 /* ---------- the buttons ---------- */
 function pull(value){
-  var go = function(v){ busy('Get projects from Canvas', 'Pulling from Canvas. This can take a few minutes...'); call('webPull', v).then(function(r){ showResult('Get projects from Canvas', r); }).catch(fail('Get projects from Canvas')); };
+  /* Version 29: when new work came in, go straight on to getting it ready, then offer Check names */
+  var go = function(v){ busy('Get projects from Canvas', 'Pulling from Canvas. This can take a few minutes...'); call('webPull', v).then(function(r){
+    if (r && r.ok && r.extra && r.extra.pulled > 0 && !r.extra.more) return clean('', 0, { pulled: r });
+    showResult('Get projects from Canvas', r);
+  }).catch(fail('Get projects from Canvas')); };
   if (value) return go(value);
   if (ST && !ST.canvas) return settings('Connect to Canvas first, then pull.');
   pickAssignment('Get projects from Canvas', 'Which assignment do you want to pull?', 'Pull submissions', true, go);
@@ -5467,10 +5792,11 @@ function paper(){
     call('webScanFolder', v).then(function(r){ if (r && r.ok) uploadScan(r.run); else showResult('Paper test or quiz', r); }).catch(fail('Paper test or quiz'));
   });
 }
-function clean(looseRun, rounds){
+function clean(looseRun, rounds, after){
   rounds = rounds || 0;
   var token = String(Date.now()) + Math.random().toString(36).slice(2);
-  busy('Clean the Inbox', rounds ? 'Still working (Google makes the tool take breaks on big batches)...' : 'Removing names and making the coded files. This can take a few minutes...');
+  busy(after ? 'Get projects from Canvas' : 'Clean the Inbox', rounds ? 'Still working (Google makes the tool take breaks on big batches)...'
+    : after ? 'Pulled. Now getting the files ready for you to check for names. This can take a few minutes...' : 'Getting the files ready for you to check for names. This can take a few minutes...');
   var handle = function(r){
     if (!r || r.ok === undefined) return poll(token, 0).then(handle);
     if (r.needLoose) {
@@ -5483,10 +5809,23 @@ function clean(looseRun, rounds){
       buttons(d, [{ label: 'Cancel', fn: closeDialog }, { label: 'Clean them', cls: 'go', fn: function(){ var v = t.value.trim() || sel.value; if (!v) { err.textContent = 'Choose an assignment first.'; return; } clean(v); } }]);
       return;
     }
-    if (r.more && rounds < 15) return clean(looseRun, rounds + 1);
+    if (r.more && rounds < 15) return clean(looseRun, rounds + 1, after);
+    if (after) return pulledAndReady(after.pulled, r);
     showResult('Clean the Inbox', r);
   };
   call('webProcess', token, looseRun || '').then(handle).catch(function(e){ poll(token, 0).then(function(r){ if (r) handle(r); else fail('Clean the Inbox')(e); }); });
+}
+/* Version 29: one result for Pull and getting ready, with a button straight into Check names */
+function pulledAndReady(pulled, r){
+  var d = openDialog('Get projects from Canvas');
+  d.appendChild(el('p', '', (pulled && pulled.text) || 'Pulled.'));
+  if (r && r.ok === false) { var e = el('p'); e.style.color = 'var(--red)'; e.textContent = r.error; d.appendChild(e); }
+  else d.appendChild(el('p', '', (r && r.text) || 'Ready.'));
+  var run = pulled && pulled.extra && pulled.extra.run;
+  var list = [{ label: 'Later', fn: function(){ closeDialog(); refresh(); } }];
+  if (run && r && r.ok !== false) list.push({ label: 'Check names now', cls: 'go', fn: function(){ closeDialog(); openView('check', 'Check names: ' + run, run); } });
+  else list[0] = { label: 'OK', cls: 'go', fn: function(){ closeDialog(); refresh(); } };
+  buttons(d, list);
 }
 function poll(token, n){
   return new Promise(function(res){ setTimeout(res, 3000); }).then(function(){ return call('webResult', token); }).then(function(r){ if (r || n >= 120) return r || { ok: false, error: 'Google stopped this run before it finished (each run can only take 6 minutes). Click Clean the Inbox again to keep going. A file that stops Google 3 times is set aside for you, so the rest still get cleaned.' }; return poll(token, n + 1); });
@@ -5876,6 +6215,7 @@ function finishAssignmentFor_(run) {
     '- its rows on the Key, Results, Log and Canvas Pulls tabs, and in Claude\'s grades Sheet (including Review)\n\n' +
     'Make sure the grades are in Canvas first. This cannot be undone.', ui.ButtonSet.YES_NO);
   if (sure !== ui.Button.YES) return;
+  const t0 = Date.now();
 
   const f = folders_();
   const codes = {};
@@ -5902,7 +6242,10 @@ function finishAssignmentFor_(run) {
   deleteRows_(ss_().getSheetByName(TAB_SCANS), r => r[0] === run, 2);
   deleteRows_(ss_().getSheetByName(TAB_PLAN), r => r[0] === run, 2);
   deleteRows_(ss_().getSheetByName(TAB_BOXES), r => r[0] === run, 2);   // version 28
-  PropertiesService.getDocumentProperties().deleteProperty('SOUT::' + run);
+  resultsFormulas_();   // version 29: deleting row 2 of Results took its name formulas with it
+  const props = PropertiesService.getDocumentProperties();
+  ['SOUT::', 'CHKF::', 'CHK::', 'OUT::', 'MADE::', 'FLAG::'].forEach(k => { try { props.deleteProperty(k + run); } catch (e) { /* ignore */ } });   // version 29: codes only, but no reason to keep them
+  timing_('Finish', t0, run, '');
 
   // Originals left loose by versions 1 to 4 (before they were kept per assignment)
   const loose = [];
@@ -5932,9 +6275,40 @@ function emptyFolder_(folder) {
 function deleteRows_(sh, test, firstRow) {
   if (!sh) return;
   const data = sh.getDataRange().getValues();
-  for (let i = data.length - 1; i >= firstRow - 1; i--) {
-    if (test(data[i])) sh.deleteRow(i + 1);
-  }
+  const rows = [];
+  for (let i = firstRow - 1; i < data.length; i++) if (test(data[i])) rows.push(i + 1);
+  deleteRowNumbers_(sh, rows);
+}
+
+/**
+ * Version 29: deletes these sheet rows (1-based) in blocks of rows next to each other, bottom block first,
+ * instead of one row at a time. If Google won't delete a block (it can't delete every row that isn't frozen),
+ * that block is emptied instead.
+ */
+function deleteRowNumbers_(sh, rows) {
+  if (!sh || !rows || !rows.length) return;
+  const sorted = rows.map(Number).filter(n => n >= 1).sort((a, b) => b - a);
+  const blocks = [];
+  sorted.forEach(n => {
+    const last = blocks[blocks.length - 1];
+    if (last && n === last.start - 1) { last.start = n; last.count++; }
+    else if (!last || n < last.start) blocks.push({ start: n, count: 1 });
+  });
+  blocks.forEach(b => {
+    try { sh.deleteRows(b.start, b.count); }
+    catch (e) { try { sh.getRange(b.start, 1, b.count, sh.getMaxColumns()).clearContent(); } catch (e2) { /* ignore */ } }
+  });
+}
+
+/** Version 29: puts the Results tab's name lookups back in D2 and E2 if a delete took them. */
+function resultsFormulas_() {
+  try {
+    const res = ss_().getSheetByName(TAB_RESULTS);
+    if (!res) return;
+    const f = res.getRange('D2:E2').getFormulas()[0];
+    if (!f[0]) res.getRange('D2').setFormula('=ARRAYFORMULA(IF(A2:A="","",IFERROR(VLOOKUP(A2:A,Key!B:D,2,FALSE),"code not found")))');
+    if (!f[1]) res.getRange('E2').setFormula('=ARRAYFORMULA(IF(A2:A="","",IFERROR(VLOOKUP(A2:A,Key!B:D,3,FALSE),"")))');
+  } catch (e) { /* ignore */ }
 }
 
 /* ========================= FILE HANDLING ========================== */
@@ -6079,7 +6453,7 @@ function scrubAndExport_(tmpId, kind, code, ctx) {
     ctx.outFolder.createFile(tmp.getAs(MimeType.PDF).setName(outName));
     return outName;
   } finally {
-    try { DriveApp.getFileById(tmpId).setTrashed(true); } catch (e) { /* ignore */ }
+    deleteForever_(tmpId);   // version 29: it has names in it, so it doesn't wait 30 days in the Trash
   }
 }
 
@@ -6129,7 +6503,7 @@ function ocrPdf_(u8, ctx) {
 }
 
 function trashQuietly_(id) {
-  try { DriveApp.getFileById(id).setTrashed(true); } catch (e) { /* ignore */ }
+  if (id) deleteForever_(id);   // version 29: temporary copies are deleted for good, not left in the Trash
 }
 
 /** True if the text holds any student's name, email or Canvas ID (also catches near-misspellings). */
@@ -6685,7 +7059,7 @@ function combineImages_(files, code, ctx) {
     ctx.outFolder.createFile(presFile.getAs(MimeType.PDF).setName(outName));
     return { outName: outName, skipped: skipped };
   } finally {
-    try { presFile.setTrashed(true); } catch (e) { /* ignore */ }
+    deleteForever_(presFile.getId());   // version 29: it has the student's pictures in it, so no 30 days in the Trash
   }
 }
 
@@ -6700,15 +7074,18 @@ function extOf_(name) {
   return m ? m[1] : '';
 }
 
+let FOLDERS = null;   // version 29: opened once per run, not every time they are needed
 function folders_() {
-  const p = PropertiesService.getDocumentProperties();
+  if (FOLDERS) return FOLDERS;
+  const p = PropertiesService.getDocumentProperties().getProperties();
   try {
-    return {
-      inbox: DriveApp.getFolderById(p.getProperty('INBOX')),
-      ready: DriveApp.getFolderById(p.getProperty('READY')),
-      done: DriveApp.getFolderById(p.getProperty('DONE')),
-      temp: DriveApp.getFolderById(p.getProperty('TEMP'))
+    FOLDERS = {
+      inbox: DriveApp.getFolderById(p.INBOX),
+      ready: DriveApp.getFolderById(p.READY),
+      done: DriveApp.getFolderById(p.DONE),
+      temp: DriveApp.getFolderById(p.TEMP)
     };
+    return FOLDERS;
   } catch (e) {
     throw new Error('Folders not found. Run Anonymizer > Set up first.');
   }
@@ -6728,6 +7105,44 @@ function ensureSheet_(name, headers) {
 
 function log_(run, code, result, note) {
   ss_().getSheetByName(TAB_LOG).appendRow([new Date(), run, code, result, note]);
+}
+
+/** Version 29: several Log rows in one write. rows: [[time, run, code, result, note], ...] */
+function logMany_(rows) {
+  if (!rows || !rows.length) return;
+  const sh = ss_().getSheetByName(TAB_LOG);
+  sh.getRange(sh.getLastRow() + 1, 1, rows.length, 5).setValues(rows);
+}
+
+/**
+ * Version 29: how long a button took, on a hidden "Timing" tab (time, what, seconds, assignment, a short note).
+ * Codes and counts only, never names. Keeps the newest 2,000 or so rows. Never stops the job it measures.
+ */
+const TAB_TIMING = 'Timing';
+function timing_(action, t0, run, note) {
+  try {
+    const row = [Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'yyyy-MM-dd HH:mm:ss'), String(action),
+      Math.round((Date.now() - t0) / 100) / 10, String(run || ''), String(note || '')];
+    // One request that doesn't need the Sheet opened; the old way if the tab isn't there yet (or that fails)
+    let done = false;
+    try {
+      const r = UrlFetchApp.fetch('https://sheets.googleapis.com/v4/spreadsheets/' + encodeURIComponent(mySheetId_()) +
+        '/values/' + encodeURIComponent(TAB_TIMING + '!A1') + ':append?valueInputOption=USER_ENTERED&insertDataOption=INSERT_ROWS', {
+          method: 'post', contentType: 'application/json', muteHttpExceptions: true,
+          headers: { Authorization: 'Bearer ' + ScriptApp.getOAuthToken() }, payload: JSON.stringify({ values: [row] }) });
+      done = r.getResponseCode() === 200;
+    } catch (e) { done = false; }
+    if (!done || Math.random() < 0.02) {
+      const ss = ss_();
+      let sh = ss.getSheetByName(TAB_TIMING);
+      if (!sh) {
+        sh = ensureSheet_(TAB_TIMING, ['Time', 'What', 'Seconds', 'Assignment', 'Note']);
+        try { sh.hideSheet(); } catch (e) { /* ignore */ }
+      }
+      if (!done) sh.appendRow(row);
+      if (sh.getLastRow() > 3000) sh.deleteRows(2, 1000);   // keeps the newest 2,000 or so
+    }
+  } catch (e) { /* timing is never worth stopping a job for */ }
 }
 
 /* END OF ANONYMIZER CODE */

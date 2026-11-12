@@ -1,7 +1,7 @@
 {
-  "version": 28,
-  "date": "2026-11-09",
-  "notes": "Check names: the tool no longer swaps names. You box each name yourself (the tool suggests boxes), mark students Checked, then Commit all checked. Nothing goes to Rowan until you commit it.",
+  "version": 29,
+  "date": "2026-11-12",
+  "notes": "Faster: Checked moves on right away, Commit saves several at once, getting projects from Canvas goes straight on to getting them ready, Send reads Canvas once and sends 10 at a time, and the home page loads faster. Temporary copies are deleted for good instead of sitting in the Trash.",
   "scopes": [
     "https://www.googleapis.com/auth/spreadsheets",
     "https://www.googleapis.com/auth/drive",
