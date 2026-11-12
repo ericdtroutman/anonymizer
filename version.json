@@ -1,7 +1,7 @@
 {
-  "version": 29,
+  "version": 30,
   "date": "2026-11-12",
-  "notes": "Faster: Checked moves on right away, Commit saves several at once, getting projects from Canvas goes straight on to getting them ready, Send reads Canvas once and sends 10 at a time, and the home page loads faster. Temporary copies are deleted for good instead of sitting in the Trash.",
+  "notes": "A full review. Names are really gone now: links, comments, photo info and leftovers from boxed pages are removed from the clean files, not just hidden. New: an Up next list, Settings in sections, and a Privacy check that shows who can open each folder and re-cleans older coded files.",
   "scopes": [
     "https://www.googleapis.com/auth/spreadsheets",
     "https://www.googleapis.com/auth/drive",

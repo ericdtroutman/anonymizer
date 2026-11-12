@@ -61,6 +61,23 @@
  *  is (the tool fills in the names it could read). The name area is painted
  *  white and the page saved as a flat picture, so the name is really gone.
  *  A test where a name still shows up is held back, NOT sent to Claude.
+ * Version 30 (2026-11-12): a full review. Safer, and it looks and works like one tool.
+ *  - Really gone: a page you didn't box used to be copied whole and then have its links and comments
+ *    unhooked. Unhooked was not gone: a comment's author name, a link's address and (through a link to another
+ *    page) that page's words were still stored in the clean file where no reader shows them. Now each page is
+ *    stripped to what draws it BEFORE it is copied, and the new file is swept for anything no page uses.
+ *  - Photos lose their hidden info (place, time, camera, owner). The picture is untouched.
+ *  - A page with typed-in comments or filled-in form boxes is saved as a picture, exactly as you saw it in
+ *    Check names. (Before, those answers were silently left out of the copy Rowan got.)
+ *  - A cleaned page is drawn again and compared when anything was taken off it; if it doesn't look the same,
+ *    it is saved as a picture instead.
+ *  - Settings > Privacy check: who can open each folder, whether Canvas works, leftovers, and a button to
+ *    re-clean coded files saved by older versions.
+ *  - The PDF add-ons are pinned to their exact contents, and pdf.js is told not to run code from a PDF
+ *    (CVE-2024-4367).
+ *  - Canvas: when Canvas says "slow down" the tool waits and tries again instead of failing.
+ *  - The app: an "Up next" list of what needs you, clearer cards, Settings in sections, Esc closes a window,
+ *    older runs tucked away, one name for each button everywhere ("Get files ready", "Check names").
  * Version 29 (2026-11-12): faster.
  *  - Check names: "Checked, next student" moves on right away and saves in
  *    the background (a save that doesn't go through puts that student back
@@ -245,7 +262,7 @@
  */
 
 const APP = 'Anonymizer';
-const APP_VERSION = 29;
+const APP_VERSION = 30;
 const NAME_BOXES = true;       // Version 28: you box names in Check names; the tool doesn't swap them
 const PAPER_TESTS_OFF = true;   // Version 27: paper tests and quizzes are graded by hand, not in this tool   // Version 17: the app compares this with the newest version from Rowan
 const TAB_ROSTER = 'Roster';
@@ -1371,18 +1388,15 @@ function cleanupScanRuns_(f, plan) {
 }
 
 function matchHtml_() {
-  return '<!doctype html><html><head><meta charset="utf-8">' +
-    '<script src="' + PDFJS_URL + '"></scr' + 'ipt>' +
-    '<script>var PDFJS_WORKER=' + JSON.stringify(PDFJS_WORKER_URL) + ';</scr' + 'ipt></head>' +
-    MATCH_PAGE_HTML + '</html>';
+  return '<!doctype html><html><head><meta charset="utf-8">' + pdfHead_(false) + '</head>' + MATCH_PAGE_HTML + '</html>';
 }
 
 const MATCH_PAGE_HTML = `
 <body>
 <style>
-  :root{--fg:#1f2933;--muted:#5f6b7a;--line:#dde3ea;--soft:#f4f6f9;--blue:#1a73e8;--blue-soft:#e8f0fe;--green:#137333;--green-soft:#e6f4ea;--red:#b3261e;--amber-soft:#fef3e0}
+  :root{--fg:#17202e;--muted:#566376;--line:#d8dee8;--soft:#f2f4f8;--blue:#23395d;--blue-soft:#e6ebf5;--green:#0b6e5f;--green-soft:#e0f2ee;--red:#b42318;--amber-soft:#fff3d1}
   *{box-sizing:border-box}
-  body{margin:0;font-family:Arial,Helvetica,sans-serif;font-size:14px;color:var(--fg);background:#fff;height:100vh;display:flex;flex-direction:column}
+  body{margin:0;font-family:ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;font-size:14px;color:var(--fg);background:#fff;height:100vh;display:flex;flex-direction:column}
   .steps{display:flex;gap:6px;padding:10px 16px;border-bottom:1px solid var(--line);align-items:center;flex-wrap:wrap}
   .steps span{padding:5px 10px;border-radius:14px;background:var(--soft);color:var(--muted);font-size:13px}
   .steps span.on{background:var(--blue);color:#fff;font-weight:bold}
@@ -1428,6 +1442,8 @@ const MATCH_PAGE_HTML = `
   .bar i{display:block;height:100%;width:0;background:var(--green);transition:width .3s}
   .box{background:var(--soft);border-radius:8px;padding:14px 16px;max-width:760px;line-height:1.5;white-space:pre-wrap}
   .center{padding:60px;text-align:center;color:var(--muted)}
+  button{font-family:inherit}
+  button:focus-visible,select:focus-visible,input:focus-visible,textarea:focus-visible{outline:2px solid var(--blue);outline-offset:2px}
 </style>
 <div class="steps" id="steps"></div>
 <div class="body" id="body"><div class="center">Loading...</div></div>
@@ -1437,7 +1453,6 @@ var $ = function(id){ return document.getElementById(id); };
 function el(tag, cls, text){ var e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined) e.textContent = text; return e; }
 function say(t, bad){ $('msg').textContent = t || ''; $('msg').className = 'msg' + (bad ? ' err' : ''); }
 function call(fn){ var args = Array.prototype.slice.call(arguments, 1); return new Promise(function(ok, no){ var r = google.script.run.withSuccessHandler(ok).withFailureHandler(no); r[fn].apply(r, args); }); }
-if (window.pdfjsLib) { try { pdfjsLib.GlobalWorkerOptions.workerSrc = PDFJS_WORKER; } catch (e) {} }
 
 var STEPS = ['Where tests start', 'Name area', 'Who is it', 'Save'];
 var S = { step: 0, run: '', pages: [], starts: {}, students: [], strip: 0.12, blankAll: false, who: {}, docs: {} };
@@ -1465,7 +1480,7 @@ function doc(p){
       for (var i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
       return bytes;
     });
-  }).then(function(bytes){ return pdfjsLib.getDocument({ data: bytes }).promise.then(function(d){ return d.getPage(1); }); });
+  }).then(function(bytes){ return openPdf(bytes).then(function(d){ return d.getPage(1); }); });
   return S.docs[p.fileId];
 }
 /* Draws page p into canvas cv, widthPx wide. top/bottom = the part of the page to show (0 to 1). white = blank the top this much. */
@@ -1790,8 +1805,9 @@ function canvasFetch_(pathOrUrl, opts) {
   const s = canvasSettings_();
   const url = /^https?:/.test(pathOrUrl) ? pathOrUrl : s.base + pathOrUrl;
   const o = Object.assign({ muteHttpExceptions: true, headers: { Authorization: 'Bearer ' + s.token } }, opts || {});
-  const resp = UrlFetchApp.fetch(url, o);
+  const resp = patientFetch_(url, o, !o.method || String(o.method).toLowerCase() === 'get');   // version 30: waits when Canvas says slow down
   const code = resp.getResponseCode();
+  if (throttled_(resp)) throw new Error('Canvas is busy and asked the tool to slow down. Wait a minute and try again.');
   if (code === 401) throw new Error('Canvas said the token is not valid (401) for ' + url.replace(s.base, '').split('?')[0] + '. Make a new token and use Connect to Canvas again.');
   if (code >= 400) throw new Error('Canvas error ' + code + ' for ' + url.replace(s.base, ''));
   return resp;
@@ -1817,7 +1833,7 @@ function canvasDownload_(url) {
   for (let hop = 0; hop < 8; hop++) {
     const o = { muteHttpExceptions: true, followRedirects: false };
     if (hostOf_(next) === baseHost) o.headers = { Authorization: 'Bearer ' + s.token };
-    let resp = UrlFetchApp.fetch(next, o);
+    let resp = patientFetch_(next, o, true);
     let code = resp.getResponseCode();
     if ((code === 401 || code === 403) && o.headers) {   // the link may carry its own permission; try it without the token
       delete o.headers;
@@ -2003,7 +2019,7 @@ function pullSubmissions_(ui, asg) {
     (problems.length ? '\n\n' + problems.length + ' student(s) could not be downloaded this time. Run Pull submissions again later to retry them:\n' +
       problems.slice(0, 10).join('\n') + (problems.length > 10 ? '\n...and ' + (problems.length - 10) + ' more.' : '') : '') +
     (stopped ? '\n\nNot finished (Google time limit). Run Pull submissions again to get the rest.' : '') +
-    '\n\n' + (autoRunIsOn_() ? 'Auto-run will clean them within about 10 minutes.' : 'Next: click "Clean the Inbox now" in the app (or Anonymizer > 2. Process the Inbox).') +
+    '\n\n' + (autoRunIsOn_() ? 'Auto-run will clean them within about 10 minutes.' : 'Next: click "Get files ready" in the app (or Anonymizer > 2. Process the Inbox).') +
     (noFile ? '\n\n' + noFile + ' student(s) turned in something Pull can\'t download (usually Google Assignments, a recording, or a link from another tool). ' +
       'They are not marked as pulled. In Canvas, open each one, download it as a PDF with the student\'s name in the file name, and drop it in Settings > 1 Inbox.' : ''),
     ui.ButtonSet.OK);
@@ -2269,9 +2285,12 @@ function sendGradesFor_(asg) {
     catch (e) { plan.send.slice(i, i + 10).forEach(t => errors.push(String(data[t.row - 1][0]) + ': ' + e.message)); continue; }
     resps.forEach((r, j) => {
       const t = plan.send[i + j];
-      const code = r.getResponseCode();
+      let code = r.getResponseCode();
+      if (throttled_(r)) {   // version 30: Canvas said slow down, so it did not take this one; wait and send it again by itself
+        try { r = patientFetch_(reqs[i + j].url, reqs[i + j], false, true); code = r.getResponseCode(); } catch (e) { /* reported below */ }
+      }
       if (code >= 200 && code < 300) { fg[t.row - 2] = ['Sent ' + stamp(), t.sig]; sent++; }
-      else errors.push(String(data[t.row - 1][0]) + ': Canvas error ' + code + (code === 401 ? ' (the token is not valid; make a new one and connect again)' : ''));
+      else errors.push(String(data[t.row - 1][0]) + ': ' + (throttled_(r) ? 'Canvas was too busy; click Send again in a minute' : 'Canvas error ' + code + (code === 401 ? ' (the token is not valid; make a new one and connect again)' : '')));
     });
   }
   writeFg();
@@ -2508,18 +2527,15 @@ function reviewDecide(row, expect, points) {
 }
 
 function reviewHtml_() {
-  return '<!doctype html><html><head><meta charset="utf-8">' +
-    '<script src="' + PDFJS_URL + '"></scr' + 'ipt>' +
-    '<script>var PDFJS_WORKER=' + JSON.stringify(PDFJS_WORKER_URL) + ';</scr' + 'ipt></head>' +
-    REVIEW_PAGE_HTML + '</html>';
+  return '<!doctype html><html><head><meta charset="utf-8">' + pdfHead_(false) + '</head>' + REVIEW_PAGE_HTML + '</html>';
 }
 
 const REVIEW_PAGE_HTML = `
 <body>
 <style>
-  :root{--fg:#1f2933;--muted:#5f6b7a;--line:#dde3ea;--soft:#f4f6f9;--blue:#1a73e8;--blue-soft:#e8f0fe;--green:#137333;--green-soft:#e6f4ea;--red:#b3261e;--red-soft:#fce8e6;--amber:#8a5300;--amber-soft:#fef3e0}
+  :root{--fg:#17202e;--muted:#566376;--line:#d8dee8;--soft:#f2f4f8;--blue:#23395d;--blue-soft:#e6ebf5;--green:#0b6e5f;--green-soft:#e0f2ee;--red:#b42318;--red-soft:#fde8e6;--amber:#8a5a00;--amber-soft:#fff3d1}
   *{box-sizing:border-box}
-  body{margin:0;font-family:Arial,Helvetica,sans-serif;font-size:14px;color:var(--fg);background:#fff;height:100vh;overflow:hidden}
+  body{margin:0;font-family:ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;font-size:14px;color:var(--fg);background:#fff;height:100vh;overflow:hidden}
   .top{display:flex;align-items:center;gap:12px;padding:10px 16px;border-bottom:1px solid var(--line);flex-wrap:wrap}
   .top select{font-size:14px;padding:6px 8px;max-width:360px}
   .top label{color:var(--muted);display:flex;align-items:center;gap:6px;cursor:pointer}
@@ -2563,6 +2579,8 @@ const REVIEW_PAGE_HTML = `
   .done{padding:50px 40px;max-width:640px;line-height:1.6}
   .done h2{font-size:22px}
   .done li{margin-bottom:4px}
+  button{font-family:inherit}
+  button:focus-visible,select:focus-visible,input:focus-visible,textarea:focus-visible{outline:2px solid var(--blue);outline-offset:2px}
 </style>
 <div class="top">
   <select id="asg" aria-label="Assignment"></select>
@@ -2588,7 +2606,6 @@ var $ = function(id){ return document.getElementById(id); };
 function el(tag, cls, text){ var e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined) e.textContent = text; return e; }
 function pts(n){ return (n === null || n === undefined || n === '') ? '?' : String(n); }
 
-if (window.pdfjsLib) { try { pdfjsLib.GlobalWorkerOptions.workerSrc = PDFJS_WORKER; } catch (e) {} }
 
 google.script.run.withSuccessHandler(start).withFailureHandler(fail).reviewData();
 
@@ -2668,7 +2685,7 @@ function card(it){
   opts.push({ cls: 'none', label: 'No credit', v: 0, key: 'N' });
   opts.forEach(function(o){
     var b = el('button', o.cls); b.type = 'button';
-    b.appendChild(el('span', '', o.label + (o.key !== 'R' && it.rowan === o.v ? '  (Rowan\u2019s pick)' : '')));
+    b.appendChild(el('span', '', o.label + (o.key !== 'R' && it.rowan === o.v ? '  (Rowan’s pick)' : '')));
     b.appendChild(el('b', '', String(o.v)));
     if (it.eric !== null && it.eric === o.v) b.classList.add('picked');
     b.onclick = function(){ decide(it, o.v); };
@@ -2746,7 +2763,7 @@ function show(it){
       var raw = atob(f.data), bytes = new Uint8Array(raw.length);
       for (var i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
       f.data = null;
-      f.doc = pdfjsLib.getDocument({ data: bytes }).promise;
+      f.doc = openPdf(bytes);
     }
     if (viewing && viewing.assignment + '|' + viewing.code === key) render(f, viewing.page, viewing.where);
   }).withFailureHandler(function(e){
@@ -3063,7 +3080,7 @@ function commitUploadStart(run, folderId, name, size) {
   const resp = UrlFetchApp.fetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id', {
     method: 'post', contentType: 'application/json; charset=UTF-8', muteHttpExceptions: true,
     headers: { Authorization: 'Bearer ' + ScriptApp.getOAuthToken(), 'X-Upload-Content-Type': 'application/pdf', 'X-Upload-Content-Length': String(size) },
-    payload: JSON.stringify({ name: name, parents: [folder.getId()], mimeType: 'application/pdf' })
+    payload: JSON.stringify({ name: name, parents: [folder.getId()], mimeType: 'application/pdf', description: CLEAN_LABEL })
   });
   const h = resp.getHeaders() || {};
   const url = h['Location'] || h['location'];
@@ -3237,23 +3254,21 @@ function commitHold(run, fileId, reason) {
 }
 
 function checkHtml_(run) {
-  return '<!doctype html><html><head><meta charset="utf-8">' +
-    '<script src="' + PDFJS_URL + '"></scr' + 'ipt>' +
-    '<script src="' + PDFLIB_URL + '"></scr' + 'ipt>' +
-    '<script>var PDFJS_WORKER=' + JSON.stringify(PDFJS_WORKER_URL) + ';var RUN=' + JSON.stringify(String(run)) + ';</scr' + 'ipt></head>' +
-    CHECK_PAGE_HTML + '</html>';
+  return '<!doctype html><html><head><meta charset="utf-8">' + pdfHead_(true, run) + '</head>' + CHECK_PAGE_HTML + '</html>';
 }
 
 const CHECK_PAGE_HTML = `
 <body>
 <style>
-  :root{--fg:#1f2933;--muted:#5f6b7a;--line:#dde3ea;--soft:#f4f6f9;--blue:#1a73e8;--blue-soft:#e8f0fe;--green:#137333;--green-soft:#e6f4ea;--red:#c5221f;--red-soft:#fce8e6;--amber:#b06000;--amber-soft:#fef3e0}
+  :root{--fg:#17202e;--muted:#566376;--line:#d8dee8;--soft:#f2f4f8;--blue:#23395d;--blue-soft:#e6ebf5;--green:#0b6e5f;--green-soft:#e0f2ee;--red:#b42318;--red-soft:#fde8e6;--amber:#8a5a00;--amber-soft:#fff3d1}
   *{box-sizing:border-box}
-  body{margin:0;font-family:Arial,Helvetica,sans-serif;font-size:14px;color:var(--fg);height:100vh;display:flex;flex-direction:column;background:#fff}
+  body{margin:0;font-family:ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;font-size:14px;color:var(--fg);height:100vh;display:flex;flex-direction:column;background:#fff}
   .top{display:flex;align-items:center;gap:10px;padding:8px 14px;border-bottom:1px solid var(--line);flex-wrap:wrap}
   .top select{font-size:14px;padding:5px}
   .top .who{font-weight:bold;font-size:15px}
   .top .spacer{flex:1}
+  .prog{height:4px;background:var(--soft)}
+  .prog i{display:block;height:100%;width:0;background:var(--green);transition:width .25s}
   button{font-size:13px;padding:6px 11px;border-radius:7px;border:1px solid var(--line);background:#fff;cursor:pointer;color:var(--fg)}
   button.go{background:var(--blue);border-color:var(--blue);color:#fff;font-weight:bold}
   button.ok{background:var(--green);border-color:var(--green);color:#fff;font-weight:bold;font-size:15px;padding:10px 14px;width:100%}
@@ -3296,6 +3311,8 @@ const CHECK_PAGE_HTML = `
   .dialog .row{display:flex;gap:8px;justify-content:flex-end;margin-top:16px}
   .bar{height:10px;background:var(--soft);border-radius:5px;overflow:hidden;margin:12px 0}
   .bar i{display:block;height:100%;width:0;background:var(--green);transition:width .3s}
+  button{font-family:inherit}
+  button:focus-visible,select:focus-visible,input:focus-visible,textarea:focus-visible{outline:2px solid var(--blue);outline-offset:2px}
 </style>
 <div class="top">
   <select id="filter" aria-label="Show">
@@ -3309,6 +3326,7 @@ const CHECK_PAGE_HTML = `
   <span class="spacer"></span>
   <button id="commit" class="go" type="button" disabled>Commit all checked</button>
 </div>
+<div class="prog" aria-hidden="true"><i id="progFill"></i></div>
 <div class="grid">
   <div class="list" id="list"></div>
   <div class="pages" id="pages"><div class="center">Loading...</div></div>
@@ -3321,7 +3339,6 @@ function el(tag, cls, text){ var e = document.createElement(tag); if (cls) e.cla
 function call(fn){ var args = Array.prototype.slice.call(arguments, 1); return new Promise(function(ok, no){ var r = google.script.run.withSuccessHandler(ok).withFailureHandler(no); r[fn].apply(r, args); }); }
 function rpc(name, args){ return call('rpc', name, args || []); }
 function errText(e){ return (e && e.message) ? e.message : String(e); }
-if (window.pdfjsLib) { try { pdfjsLib.GlobalWorkerOptions.workerSrc = PDFJS_WORKER; } catch (e) {} }
 
 var D = null, files = [], shown = [], at = 0, drawing = 0, ST = {}, RX = null;
 var EMAIL_RX = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}/g;
@@ -3375,6 +3392,7 @@ function counts(){
   $('count').textContent = c + ' of ' + files.length + ' checked' + (h ? ', ' + h + ' held back' : '');
   $('commit').textContent = c ? 'Commit all checked (' + c + ')' : 'Commit all checked';
   $('commit').disabled = !c;
+  $('progFill').style.width = files.length ? (100 * c / files.length) + '%' : '0';
 }
 function renderList(){
   var l = $('list'); l.innerHTML = '';
@@ -3481,7 +3499,7 @@ function show(){
       pg.appendChild(im); pages.appendChild(pg); PAGES[1] = pg; drawBoxes(f, 1);
       st.seen = true; done(); side(f); return;
     }
-    return pdfjsLib.getDocument({ data: bytes.slice() }).promise.then(function(doc){
+    return openPdf(bytes.slice()).then(function(doc){
       var n = 0, found = [];
       function one(){
         if (mine !== drawing) return;
@@ -3610,7 +3628,7 @@ function side(f){
   var n = st.boxes.length, pagesWith = {};
   st.boxes.forEach(function(b){ pagesWith[b.p] = true; });
   var info = el('div', 'box soft');
-  info.appendChild(el('div', '', n ? n + ' box' + (n === 1 ? '' : 'es') + ' on ' + Object.keys(pagesWith).length + ' page' + (Object.keys(pagesWith).length === 1 ? '' : 's') + '. Those pages become pictures; the rest stay as they are.' : 'No boxes yet.'));
+  info.appendChild(el('div', '', n ? n + ' box' + (n === 1 ? '' : 'es') + ' on ' + Object.keys(pagesWith).length + ' page' + (Object.keys(pagesWith).length === 1 ? '' : 's') + '. Those pages become pictures; the rest keep their look and words.' : 'No boxes yet.'));
   if (st.found) info.appendChild(el('div', 'muted', 'The tool found ' + st.found + ' class-list name' + (st.found === 1 ? '' : 's') + ' in the typed words and boxed them (amber). Click the x on one that isn’t really a name.'));
   if (st.notNames.length) info.appendChild(el('div', 'muted', st.notNames.length + ' you marked “not a name” (gray dashes).'));
   s.appendChild(info);
@@ -3683,38 +3701,101 @@ function flatPage(doc, num, boxes){
       .then(function(jpg){ return { jpg: jpg, W: base.width, H: base.height }; });
   });
 }
-function blankInfo(out, code){
-  out.setTitle('');   /* version 29: no code in the hidden file info, so moving a file can't leave an old code in it */ out.setAuthor(''); out.setSubject(''); out.setKeywords([]);
-  out.setCreator('Student Work Anonymizer'); out.setProducer('Student Work Anonymizer');
-  return out;
-}
+function blankInfo(out){ return pdfBlankInfo_(out); }
 function addFlat(out, fp){ return out.embedJpg(fp.jpg).then(function(img){ out.addPage([fp.W, fp.H]).drawImage(img, { x: 0, y: 0, width: fp.W, height: fp.H }); }); }
-function buildPdf(f, doc, bytes, byPage){
+/*
+ * Version 30. One student's clean file.
+ *  - A page with a box becomes a flat picture with the boxes painted white (as before).
+ *  - A page with typed-in comments, stamps, drawings or filled-in form boxes also becomes a picture, exactly
+ *    as you saw it. (Before, those were silently dropped from the copy Rowan got.)
+ *  - Every other page keeps its look and its words. It is stripped to what draws it BEFORE it is copied, then
+ *    the new file is swept: hidden notes, photo info, pictures the page never draws, and anything no page
+ *    uses are removed (the shared pdf...Functions, the same code the server uses).
+ *  - If a class-list name is still stored anywhere outside the pages' words, or a cleaned page doesn't look
+ *    the same as it did, the safe way is used instead: that page (or every page) is saved as a picture.
+ */
+function thumb(page){
+  var base = page.getViewport({ scale: 1 });
+  var vp = page.getViewport({ scale: 220 / base.width });
+  var cv = document.createElement('canvas'); cv.width = Math.round(vp.width); cv.height = Math.round(vp.height);
+  var x = cv.getContext('2d'); x.fillStyle = '#fff'; x.fillRect(0, 0, cv.width, cv.height);
+  return page.render({ canvasContext: x, viewport: vp }).promise.then(function(){ return x.getImageData(0, 0, cv.width, cv.height); });
+}
+function sameLook(a, b){
+  if (a.width !== b.width || a.height !== b.height) return false;
+  var off = 0, n = a.data.length;
+  for (var i = 0; i < n; i += 4) if (Math.abs(a.data[i] - b.data[i]) + Math.abs(a.data[i + 1] - b.data[i + 1]) + Math.abs(a.data[i + 2] - b.data[i + 2]) > 60) off++;
+  return off <= (n / 4) * 0.002;
+}
+/* A photo with its hidden info cut out must still open as the same size picture, or the original is kept */
+function samePhoto(a, b){
+  if (!window.createImageBitmap) return Promise.resolve(false);
+  var mk = function(u){ return createImageBitmap(new Blob([u], { type: 'image/jpeg' })); };
+  return Promise.all([mk(a), mk(b)]).then(function(r){
+    var ok = r[0].width === r[1].width && r[0].height === r[1].height;
+    r.forEach(function(x){ if (x.close) x.close(); });
+    return ok;
+  }).catch(function(){ return false; });
+}
+var CLEAN_STATS = { photos: 0, extras: 0, marked: 0, safe: 0 };   // for the Done box
+async function buildPdf(f, doc, bytes, byPage, force){
   var L = window.PDFLib;
-  var flatAll = function(){
-    return L.PDFDocument.create().then(function(out){
-      var chain = Promise.resolve();
-      for (var i = 1; i <= doc.numPages; i++) (function(n){ chain = chain.then(function(){ return flatPage(doc, n, byPage[n] || []).then(function(fp){ return addFlat(out, fp); }); }); })(i);
-      return chain.then(function(){ return blankInfo(out, f.code).save(); }).then(function(b){ return { bytes: b, flat: doc.numPages, all: true }; });
-    });
+  force = force || {};
+  var flatAll = async function(){
+    var out = await L.PDFDocument.create();
+    for (var n = 1; n <= doc.numPages; n++) await addFlat(out, await flatPage(doc, n, byPage[n] || []));
+    CLEAN_STATS.safe++;
+    return { bytes: await blankInfo(out).save(), flat: doc.numPages, all: true };
   };
-  return L.PDFDocument.load(bytes, { ignoreEncryption: true, updateMetadata: false }).then(function(src){
-    if (src.isEncrypted || src.getPageCount() !== doc.numPages) return flatAll();
-    return L.PDFDocument.create().then(function(out){
-      var chain = Promise.resolve(), flat = 0;
-      for (var i = 0; i < doc.numPages; i++) (function(i){
-        chain = chain.then(function(){
-          if (byPage[i + 1]) { flat++; return flatPage(doc, i + 1, byPage[i + 1]).then(function(fp){ return addFlat(out, fp); }); }
-          return out.copyPages(src, [i]).then(function(cp){
-            var p = cp[0];
-            ['Annots', 'AA'].forEach(function(k){ try { p.node.delete(L.PDFName.of(k)); } catch (e) {} });   // links, comments, page actions
-            out.addPage(p);
-          });
-        });
-      })(i);
-      return chain.then(function(){ return blankInfo(out, f.code).save(); }).then(function(b){ return { bytes: b, flat: flat, all: false }; });
-    });
-  }).catch(function(){ return flatAll(); });
+  try {
+    var src = await L.PDFDocument.load(bytes, { ignoreEncryption: true, updateMetadata: false });
+    if (src.isEncrypted || src.getPageCount() !== doc.numPages) return await flatAll();
+    var total = doc.numPages, flatSet = {}, marked = 0, i;
+    for (i = 1; i <= total; i++) {
+      if (byPage[i] || force[i]) { flatSet[i] = true; continue; }
+      var notes = await doc.getPage(i).then(function(pg){ return pg.getAnnotations(); }).catch(function(){ return [{ subtype: '?' }]; });
+      if (notes.some(function(a){ return a.subtype !== 'Link' && a.subtype !== 'Popup'; })) { flatSet[i] = true; marked++; }
+    }
+    var kept = [];
+    for (i = 1; i <= total; i++) if (!flatSet[i]) kept.push(i - 1);
+    kept.forEach(function(k){ pdfBarePage_(L, src.getPage(k).node); });   // before the copy, so nothing it pointed at comes along
+    var out = await L.PDFDocument.create();
+    var copies = kept.length ? await out.copyPages(src, kept) : [];        // one copy for all of them: shared pictures are stored once
+    var at = 0, flat = 0, keptNodes = [], keptNums = [];
+    for (i = 1; i <= total; i++) {
+      if (flatSet[i]) { flat++; await addFlat(out, await flatPage(doc, i, byPage[i] || [])); }
+      else { var p = copies[at++]; out.addPage(p); keptNodes.push(p.node); keptNums.push(i); }
+    }
+    blankInfo(out);
+    pdfStripMeta_(L, out);
+    var jobs = pdfImageJobs_(L, out), photos = 0;
+    for (var j = 0; j < jobs.length; j++) if (await samePhoto(jobs[j].stream.contents, jobs[j].clean)) { pdfApplyImage_(L, out, jobs[j]); photos++; }
+    var un = pdfUnusedXObjects_(L, out, keptNodes);
+    pdfPrune_(L, out);
+    var hidden = pdfHiddenText_(L, out).filter(function(t){ return t !== 'Student Work Anonymizer' && !/^D:\\d{14}/.test(t); }).join(' \\n ');
+    RX.lastIndex = 0;
+    if (RX.test(hidden)) return await flatAll();
+    var saved = await out.save();
+    if (un.pages.length) {   // a picture list changed: draw those pages again and make sure they look the same
+      var again = await openPdf(saved.slice()), bad = {}, any = false;
+      for (var q = 0; q < un.pages.length; q++) {
+        var num = keptNums[un.pages[q]];
+        var before = await thumb(await doc.getPage(num)), after = await thumb(await again.getPage(num));
+        if (!sameLook(before, after)) { bad[num] = true; any = true; }
+      }
+      try { again.destroy(); } catch (e) {}
+      if (any) {
+        if (force.again) return await flatAll();
+        Object.keys(force).forEach(function(k){ bad[k] = force[k]; });
+        bad.again = true;
+        return await buildPdf(f, doc, bytes, byPage, bad);
+      }
+    }
+    CLEAN_STATS.photos += photos; CLEAN_STATS.extras += un.removed; CLEAN_STATS.marked += marked;
+    return { bytes: saved, flat: flat, all: false };
+  } catch (e) {
+    return await flatAll();
+  }
 }
 function buildFromImage(f, bytes, boxes){
   var L = window.PDFLib;
@@ -3730,7 +3811,7 @@ function buildFromImage(f, bytes, boxes){
       return L.PDFDocument.create().then(function(out){
         return out.embedJpg(jpg).then(function(img){
           out.addPage([W, H]).drawImage(img, { x: (W - cv.width * s) / 2, y: (H - cv.height * s) / 2, width: cv.width * s, height: cv.height * s });
-          return blankInfo(out, f.code).save();
+          return blankInfo(out).save();
         });
       });
     }).then(function(b){ return { bytes: b, flat: 1, all: true }; });
@@ -3742,7 +3823,7 @@ function upload(folderId, name, bytes){
     return fetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id', {
       method: 'POST',
       headers: { Authorization: 'Bearer ' + t, 'Content-Type': 'application/json; charset=UTF-8', 'X-Upload-Content-Type': 'application/pdf', 'X-Upload-Content-Length': String(bytes.length) },
-      body: JSON.stringify({ name: name, parents: [folderId], mimeType: 'application/pdf' })
+      body: JSON.stringify({ name: name, parents: [folderId], mimeType: 'application/pdf', description: CLEAN_LABEL })
     });
   }).then(function(r){
     var loc = r.headers.get('Location') || r.headers.get('location');
@@ -3776,7 +3857,7 @@ function commitOne(f, plan){
   st.boxes.forEach(function(b){ (byPage[b.p] = byPage[b.p] || []).push(b); });
   return getBytes(f).then(function(bytes){
     if (isImage(f)) return buildFromImage(f, bytes, byPage[1] || []);
-    return pdfjsLib.getDocument({ data: bytes.slice() }).promise.then(function(doc){
+    return openPdf(bytes.slice()).then(function(doc){
       var hits = [], chain = Promise.resolve();
       for (var n = 1; n <= doc.numPages; n++) (function(n){ chain = chain.then(function(){ return doc.getPage(n).then(function(pg){ return pageHits(pg, n); }).then(function(h){ hits = hits.concat(h); }); }); })(n);
       return chain.then(function(){
@@ -3806,7 +3887,7 @@ $('commit').onclick = function(){
   if (!todo.length) return;
   var left = files.length - todo.length;
   var d = openDialog('Commit ' + todo.length + ' checked student' + (todo.length === 1 ? '' : 's') + '?');
-  d.appendChild(el('p', '', 'Each boxed page is painted out and saved as a picture. The other pages stay as they are, without links, comments or file info. The clean files go to “2 Ready for Claude” for Rowan.'));
+  d.appendChild(el('p', '', 'Each boxed page is painted out and saved as a picture. The other pages keep their look and their words; links, comments, hidden notes and photo info (place, time, camera) are removed, and nothing from a boxed page is left in the file. The clean files go to “2 Ready for Claude” for Rowan.'));
   if (left) d.appendChild(el('p', '', left + ' not checked yet stay private and are not sent.'));
   d.appendChild(el('p', '', 'Keep this page open until it finishes.'));
   var row = el('div', 'row');
@@ -3852,7 +3933,14 @@ $('commit').onclick = function(){
       }; }), 3).then(function(){ line.textContent = 'Finishing up...'; return finishSome(true); });
     }).then(function(){
       var d3 = openDialog('Done');
+      var cs = CLEAN_STATS, bits = [];
+      if (cs.photos) bits.push('hidden info removed from ' + cs.photos + ' photo' + (cs.photos === 1 ? '' : 's'));
+      if (cs.extras) bits.push(cs.extras + ' picture' + (cs.extras === 1 ? '' : 's') + ' a page carried but never showed removed');
+      if (cs.marked) bits.push(cs.marked + ' page' + (cs.marked === 1 ? '' : 's') + ' with typed-in comments or form answers saved as a picture so nothing was lost');
+      if (cs.safe) bits.push(cs.safe + ' file' + (cs.safe === 1 ? '' : 's') + ' saved fully as pictures (the safe way)');
       d3.appendChild(el('p', '', saved + ' sent to “2 Ready for Claude.”' + (saved ? ' Tell Rowan “grade.”' : '')));
+      if (bits.length) { var bp = el('p', '', 'Also: ' + bits.join('; ') + '.'); bp.style.color = 'var(--muted)'; d3.appendChild(bp); }
+      CLEAN_STATS = { photos: 0, extras: 0, marked: 0, safe: 0 };
       if (held.length) d3.appendChild(el('p', '', held.length + ' held back because a name may still show: ' + held.map(function(f){ return nameOf(f.code); }).join(', ') + '. They are under “Held back.” Fix the boxes and mark them Checked again.'));
       if (failed.length) d3.appendChild(el('p', '', failed.length + ' did not save (they stay checked, so Commit again to retry): ' + failed.map(function(x){ return nameOf(x.f.code) + ' (' + x.e + ')'; }).join('; ')));
       var r2 = el('div', 'row'); var okb = el('button', 'go', 'OK'); okb.type = 'button'; okb.onclick = closeDialog; r2.appendChild(okb); d3.appendChild(r2);
@@ -4005,13 +4093,13 @@ function driveKids_(parentIds) {
     const q = '(' + ids.slice(i, i + 40).map(id => "'" + id + "' in parents").join(' or ') + ') and trashed = false';
     let token = '';
     do {
-      const opt = v3 ? { q: q, pageSize: 1000, fields: 'nextPageToken,files(id,name,mimeType,parents)' }
-                     : { q: q, maxResults: 1000, fields: 'nextPageToken,items(id,title,mimeType,parents(id))' };
+      const opt = v3 ? { q: q, pageSize: 1000, fields: 'nextPageToken,files(id,name,mimeType,parents,description)' }
+                     : { q: q, maxResults: 1000, fields: 'nextPageToken,items(id,title,mimeType,parents(id),description)' };
       if (token) opt.pageToken = token;
       const r = Drive.Files.list(opt);
       (r.files || r.items || []).forEach(x => out.push({
         id: x.id, name: String(x.name || x.title || ''), folder: x.mimeType === 'application/vnd.google-apps.folder',
-        parents: (x.parents || []).map(p => typeof p === 'string' ? p : p.id)
+        parents: (x.parents || []).map(p => typeof p === 'string' ? p : p.id), desc: String(x.description || '')
       }));
       token = r.nextPageToken || '';
     } while (token);
@@ -4389,7 +4477,7 @@ function webScanFolder(value) {
 function webAutoRun(on) {
   ScriptApp.getProjectTriggers().filter(t => t.getHandlerFunction() === 'autoProcess').forEach(t => ScriptApp.deleteTrigger(t));
   if (on) ScriptApp.newTrigger('autoProcess').timeBased().everyMinutes(10).create();
-  return { ok: true, text: on ? 'Auto-run is on. Every 10 minutes the tool cleans what is waiting in the Inbox folders.' : 'Auto-run is off. Use "Clean the Inbox now" when you want files cleaned.' };
+  return { ok: true, text: on ? 'Auto-run is on. Every 10 minutes the tool gets new work in the Inbox ready for you to check.' : 'Auto-run is off. Click "Get files ready" when new work comes in.' };
 }
 function webConnectCanvas(base, token) {
   const m = String(base || '').trim().match(/^(https?:\/\/[^\/\s]+)/i);
@@ -4451,19 +4539,19 @@ async function webProcess_(looseRun) {
     props.setProperty('ACTIVE_RUN', run);
     const r = await processBatch_(run, f.inbox, f, roster, start);
     results.push(r);
-    if (r.timedOut) return { ok: true, more: true, text: (r.progress || (r.made + ' file(s) cleaned so far')) + ' for ' + r.run + '. Still going...' };
+    if (r.timedOut) return { ok: true, more: true, text: (r.progress || (r.made + ' file(s) ready so far')) + ' for ' + r.run + '. Still going...' };
     props.deleteProperty('ACTIVE_RUN');
   }
   const subs = assignmentInboxes_(f.inbox);
   for (let i = 0; i < subs.length; i++) {
     const r = await batchFor_(subs[i], f, roster, start);
     results.push(r);
-    if (r.timedOut) return { ok: true, more: true, text: (r.progress || (r.made + ' file(s) cleaned so far')) + ' for ' + r.run + '. Still going...' };
+    if (r.timedOut) return { ok: true, more: true, text: (r.progress || (r.made + ' file(s) ready so far')) + ' for ' + r.run + '. Still going...' };
   }
   const built = await buildScanPlans_(f, start);
   if (built.done) results.push({ text: built.text });
   if (built.stopped) return { ok: true, more: true, text: built.text + ' Still going...' };
-  if (!results.length) return { ok: true, text: 'Nothing to clean. The Inbox is empty.' };
+  if (!results.length) return { ok: true, text: 'Nothing new to get ready. The Inbox is empty.' };
   if (NAME_BOXES) return { ok: true, text: results.map(doneLine_).join('\n\n') };
   const pictures = results.some(r => r.flagged && r.scansRead === undefined && !r.text);
   return { ok: true, text: results.map(doneLine_).join('\n\n') + (pictures ? '\n\nSome files need a quick look (pictures like Canva slides can still show a name). Open Settings > 2 Ready for Claude to skim them before Rowan grades.' : '') };
@@ -4807,6 +4895,7 @@ async function webCoverFile(run, fileId, pages) {
         const turned = Math.abs(((pg.getRotation().angle || 0) % 180)) === 90;
         await addJpg(covered[i + 1], turned ? sz.height : sz.width, turned ? sz.width : sz.height);
       } else {
+        pdfBarePage_(PDFLib, src.getPage(i).node);   // version 30: nothing the page pointed at comes along
         const [cp] = await out.copyPages(src, [i]);
         out.addPage(cp);
       }
@@ -4817,10 +4906,12 @@ async function webCoverFile(run, fileId, pages) {
   }
   out.setTitle('');   /* version 29: no code in the hidden file info */ out.setAuthor(''); out.setSubject(''); out.setKeywords([]);
   out.setCreator('Student Work Anonymizer'); out.setProducer('Student Work Anonymizer');
+  pdfTidy_(PDFLib, out);   // version 30: hidden notes, photo info and anything no page uses
   const bytes = await out.save();
   const parent = file.getParents().next();
   const name = isPdf ? file.getName() : nextOutName_(m[1] + (m[2] || ''), '.pdf', parent);
   const nf = parent.createFile(u8ToBlob_(bytes, name));
+  try { nf.setDescription(CLEAN_LABEL); } catch (e) { /* ignore */ }
   deleteForever_(file.getId());
   const n = Object.keys(covered).length;
   log_(run, m[1], 'Covered in the app', n + ' page(s) painted over and saved as pictures (' + name + ').');
@@ -5179,17 +5270,15 @@ function webRosterSave(row, id, nick, full) {
 function viewerHtml_(run) {
   return '<!doctype html><html><head><meta charset="utf-8">' +
     '<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Caveat:wght@600;700&display=swap">' +
-    '<script src="' + PDFJS_URL + '"></scr' + 'ipt>' +
-    '<script>var PDFJS_WORKER=' + JSON.stringify(PDFJS_WORKER_URL) + ';var RUN=' + JSON.stringify(String(run)) + ';</scr' + 'ipt></head>' +
-    VIEWER_PAGE_HTML + '</html>';
+    pdfHead_(false, run) + '</head>' + VIEWER_PAGE_HTML + '</html>';
 }
 
 const VIEWER_PAGE_HTML = `
 <body>
 <style>
-  :root{--fg:#1f2933;--muted:#5f6b7a;--line:#dde3ea;--soft:#f4f6f9;--blue:#1a73e8;--blue-soft:#e8f0fe;--green:#137333;--green-soft:#e6f4ea;--red:#c5221f;--amber:#b06000;--amber-soft:#fef3e0}
+  :root{--fg:#17202e;--muted:#566376;--line:#d8dee8;--soft:#f2f4f8;--blue:#23395d;--blue-soft:#e6ebf5;--green:#0b6e5f;--green-soft:#e0f2ee;--red:#b42318;--amber:#8a5a00;--amber-soft:#fff3d1}
   *{box-sizing:border-box}
-  body{margin:0;font-family:Arial,Helvetica,sans-serif;font-size:14px;color:var(--fg);height:100vh;display:flex;flex-direction:column;background:#fff}
+  body{margin:0;font-family:ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;font-size:14px;color:var(--fg);height:100vh;display:flex;flex-direction:column;background:#fff}
   .top{display:flex;align-items:center;gap:10px;padding:8px 14px;border-bottom:1px solid var(--line);flex-wrap:wrap}
   .top select{font-size:14px;padding:5px}
   .top .who{font-weight:bold;font-size:15px}
@@ -5243,6 +5332,8 @@ const VIEWER_PAGE_HTML = `
   .files{display:flex;gap:6px;flex-wrap:wrap;margin-top:6px}
   .files button.on{background:var(--blue-soft);border-color:#c6d9fb}
   iframe{width:100%;height:80vh;border:0;background:#fff}
+  button{font-family:inherit}
+  button:focus-visible,select:focus-visible,input:focus-visible,textarea:focus-visible{outline:2px solid var(--blue);outline-offset:2px}
 </style>
 <div class="top">
   <select id="filter" aria-label="Show">
@@ -5263,7 +5354,6 @@ var $ = function(id){ return document.getElementById(id); };
 function el(tag, cls, text){ var e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined) e.textContent = text; return e; }
 function call(fn){ var args = Array.prototype.slice.call(arguments, 1); return new Promise(function(ok, no){ var r = google.script.run.withSuccessHandler(ok).withFailureHandler(no); r[fn].apply(r, args); }); }
 function errText(e){ return (e && e.message) ? e.message : String(e); }
-if (window.pdfjsLib) { try { pdfjsLib.GlobalWorkerOptions.workerSrc = PDFJS_WORKER; } catch (e) {} }
 var D = null, people = [], shown = [], at = 0, fileAt = 0, drawing = 0;
 
 /* Version 21: the data can be loaded again (after a file is moved) without reloading the page */
@@ -5387,7 +5477,7 @@ function show(){
     if (f.mime.indexOf('image/') === 0) { var pg = el('div', 'pg'); pg.dataset.num = '1'; var im = el('img'); im.src = f.bytes ? URL.createObjectURL(new Blob([f.bytes], { type: f.mime })) : 'data:' + f.mime + ';base64,' + f.data; pg.appendChild(im); pages.appendChild(pg); PAGES[1] = { img: im, pg: pg }; addMarks(pg, p.code, 1); return; }
     var bytes = f.bytes ? f.bytes.slice() : null;   // a copy: pdf.js takes over the one it's given
     if (!bytes) { var raw = atob(f.data); bytes = new Uint8Array(raw.length); for (var i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i); }
-    pdfjsLib.getDocument({ data: bytes }).promise.then(function(doc){
+    openPdf(bytes).then(function(doc){
       var n = 0;
       function one(){
         if (mine !== drawing || n >= doc.numPages) return;
@@ -5440,7 +5530,7 @@ function startCover(p){
       document.removeEventListener('mousemove', move); document.removeEventListener('mouseup', up);
       if (box.w < 0.005 || box.h < 0.003) { d.remove(); return; }
       COVER.boxes.push(box);
-      var x = el('b', '', '\u00d7'); x.title = 'Remove this box';
+      var x = el('b', '', '×'); x.title = 'Remove this box';
       x.onmousedown = function(ev){ ev.stopPropagation(); };
       x.onclick = function(ev){ ev.stopPropagation(); COVER.boxes = COVER.boxes.filter(function(b){ return b !== box; }); d.remove(); };
       d.appendChild(x);
@@ -5530,7 +5620,7 @@ function override(pg, code, num, m, d){
   inp.onkeydown = function(e){ if (e.key === 'Enter') sb.click(); };
   r2.appendChild(inp); r2.appendChild(sb); pop.appendChild(r2);
   var note = el('div', 'pmsg'); pop.appendChild(note);
-  var x = el('button', 'close', '\u00d7'); x.type = 'button'; x.onclick = function(){ pop.remove(); }; pop.appendChild(x);
+  var x = el('button', 'close', '×'); x.type = 'button'; x.onclick = function(){ pop.remove(); }; pop.appendChild(x);
   if (m.x > 0.5) pop.style.right = Math.max(2, 100 - m.x * 100 - 4) + '%'; else pop.style.left = Math.max(2, m.x * 100 - 4) + '%';
   pop.style.top = (m.y * 100 + 3) + '%';
   pg.appendChild(pop);
@@ -5627,102 +5717,208 @@ document.addEventListener('keydown', function(e){
 function webHomeHtml_() { return WEB_HOME_HTML; }
 
 const WEB_HOME_HTML = `<!doctype html>
-<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Student Work Anonymizer</title>
 <style>
-  :root{--fg:#1f2933;--muted:#5f6b7a;--line:#e1e6ec;--soft:#f5f7fa;--bg:#f0f3f7;--card:#fff;--blue:#1a73e8;--blue-soft:#e8f0fe;--green:#137333;--green-soft:#e6f4ea;--amber:#8a5300;--amber-soft:#fef3e0;--red:#b3261e;--red-soft:#fce8e6}
+  :root{
+    --ink:#17202e;--navy:#23395d;--navy-deep:#182a47;--muted:#566376;--line:#d8dee8;--bg:#eef1f6;--card:#fff;--soft:#f2f4f8;
+    --teal:#0b6e5f;--teal-soft:#e0f2ee;--signal:#f4b400;--amber:#8a5a00;--amber-soft:#fff3d1;--red:#b42318;--red-soft:#fde8e6;
+    /* the names the older windows on this page still use */
+    --fg:var(--ink);--blue:var(--navy);--blue-soft:#e6ebf5;--green:var(--teal);--green-soft:var(--teal-soft);
+    --font:ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;
+    --mono:ui-monospace,"Roboto Mono","SF Mono",Menlo,Consolas,monospace;
+  }
   *{box-sizing:border-box}
-  body{margin:0;font-family:Arial,Helvetica,sans-serif;font-size:14px;color:var(--fg);background:var(--bg)}
-  header{background:#fff;border-bottom:1px solid var(--line);padding:12px 20px;display:flex;align-items:center;gap:12px;flex-wrap:wrap;position:sticky;top:0;z-index:5}
-  header h1{font-size:18px;margin:0}
-  header .ver{color:var(--muted);font-size:12px;margin-right:auto}
-  .chip{display:inline-flex;align-items:center;gap:6px;padding:5px 10px;border-radius:14px;font-size:13px;background:var(--soft);color:var(--muted);border:1px solid var(--line);cursor:pointer}
-  .chip.on{background:var(--green-soft);color:var(--green);border-color:#b7dfc2}
-  .chip.off{background:var(--amber-soft);color:var(--amber);border-color:#f3d9a7}
-  main{max-width:1060px;margin:0 auto;padding:20px 16px 60px}
-  .start{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px;margin-bottom:22px}
-  .tile{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px;cursor:pointer;text-align:left;font:inherit;color:inherit}
-  .tile:hover{border-color:var(--blue);box-shadow:0 1px 4px rgba(26,115,232,.15)}
-  .tile b{display:block;font-size:15px;margin-bottom:4px}
-  .tile span{color:var(--muted);line-height:1.4}
-  .banner{background:var(--amber-soft);border:1px solid #f3d9a7;color:#4a2f00;border-radius:10px;padding:10px 14px;margin-bottom:16px;display:flex;gap:10px;align-items:center;flex-wrap:wrap}
-  h2{font-size:16px;margin:0 0 10px;display:flex;align-items:center;gap:10px}
-  h2 button{font-size:12px;padding:4px 10px}
-  .card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px 16px;margin-bottom:12px}
-  .card .top{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
-  .card .name{font-size:16px;font-weight:bold;margin-right:auto}
-  .badge{font-size:11px;padding:2px 8px;border-radius:10px;background:var(--soft);color:var(--muted);text-transform:uppercase;letter-spacing:.04em}
-  .badge.paper{background:#efedff;color:#4b3fb5}
-  .stepper{display:flex;gap:4px;margin:12px 0 10px;flex-wrap:wrap}
-  .stepper div{flex:1;min-width:92px;padding:7px 8px;border-radius:8px;background:var(--soft);color:var(--muted);font-size:12px;border:1px solid transparent}
-  .stepper div b{display:block;font-size:12px;color:inherit;margin-bottom:2px}
-  .stepper .done{background:var(--green-soft);color:var(--green)}
-  .stepper .now{background:var(--blue-soft);color:var(--blue);border-color:#c6d9fb}
-  .stepper .click{cursor:pointer}
-  .stepper .click:hover,.stepper .click:focus-visible{border-color:var(--blue);outline:none}
-  .facts{color:var(--muted);font-size:13px;margin-bottom:10px}
-  .actions{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
-  button{font-size:14px;padding:8px 14px;border-radius:8px;border:1px solid var(--line);background:#fff;cursor:pointer;color:var(--fg)}
-  button.go{background:var(--blue);color:#fff;border-color:var(--blue);font-weight:bold}
+  html{-webkit-text-size-adjust:100%}
+  body{margin:0;font-family:var(--font);font-size:15px;line-height:1.45;color:var(--ink);background:var(--bg)}
+  h1,h2,h3,p{margin:0}
+  button{font:inherit;color:var(--ink);background:#fff;border:1px solid var(--line);border-radius:8px;padding:8px 14px;cursor:pointer;line-height:1.25}
+  button:hover{border-color:#b8c2d1}
+  button:focus-visible,a:focus-visible,select:focus-visible,input:focus-visible,textarea:focus-visible,summary:focus-visible,[role=button]:focus-visible{outline:2px solid var(--navy);outline-offset:2px}
+  button.go{background:var(--navy);border-color:var(--navy);color:#fff;font-weight:600}
+  button.go:hover{background:var(--navy-deep);border-color:var(--navy-deep)}
   button.small{font-size:13px;padding:6px 10px}
   button.danger{color:var(--red)}
+  button.link{border:0;background:none;padding:4px 2px;color:var(--navy);font-weight:600;text-decoration:underline;text-decoration-color:#b8c2d1;text-underline-offset:3px}
+  button.link:hover{text-decoration-color:var(--navy)}
+  button.link.danger{color:var(--red)}
   button:disabled{opacity:.5;cursor:default}
-  .wait{background:var(--amber-soft);color:#4a2f00;border-radius:8px;padding:8px 12px;font-size:13px}
-  .empty{color:var(--muted);padding:30px;text-align:center;background:#fff;border-radius:12px;border:1px dashed var(--line)}
-  .modal{position:fixed;inset:0;background:rgba(15,23,42,.45);display:flex;align-items:center;justify-content:center;z-index:20;padding:16px}
+
+  /* ---- top bar ---- */
+  .bar{background:#fff;border-bottom:1px solid var(--line);position:sticky;top:0;z-index:5}
+  .bar .in{max-width:1040px;margin:0 auto;padding:10px 20px;display:flex;align-items:center;gap:14px;flex-wrap:wrap}
+  .brand{display:flex;align-items:center;gap:11px;margin-right:auto}
+  .mark{display:grid;gap:3px;width:26px}
+  .mark i{display:block;height:4px;border-radius:2px;background:#c3ccda}
+  .mark i:nth-child(2){height:7px;background:var(--ink);width:78%}
+  .mark i:nth-child(3){width:56%}
+  .brand h1{font-size:17px;letter-spacing:-.01em}
+  .brand .ver{display:block;font-size:12px;color:var(--muted)}
+  .pill{display:inline-flex;align-items:center;gap:7px;font-size:13px;padding:6px 11px;border-radius:20px;background:#fff}
+  .pill::before{content:"";width:8px;height:8px;border-radius:50%;background:#aab4c3}
+  .pill.on::before{background:var(--teal)}
+  .pill.off::before{background:var(--signal)}
+
+  main{max-width:1040px;margin:0 auto;padding:22px 20px 70px}
+  section{margin-bottom:30px}
+  h2{font-size:15px;font-weight:700;margin-bottom:10px}
+
+  /* ---- Up next: the one loud thing on the page ---- */
+  .next{background:var(--navy);color:#fff;border-radius:14px;padding:18px 20px 16px}
+  .nextHead{display:flex;align-items:baseline;gap:12px;margin-bottom:6px}
+  .nextHead h2{font-size:20px;letter-spacing:-.01em;margin:0;margin-right:auto}
+  .stamp{font-size:12.5px;color:#b9c6dc}
+  .todo{display:flex;align-items:center;gap:14px;padding:11px 0;border-top:1px solid rgba(255,255,255,.16)}
+  .todo:first-child{border-top:0}
+  .todo .what{flex:1;min-width:0}
+  .todo .what b{display:block;font-size:16px;font-weight:600}
+  .todo .what span{font-size:13px;color:#c9d4e6}
+  .todo button{background:var(--signal);border-color:var(--signal);color:#201600;font-weight:700;white-space:nowrap}
+  .todo button:hover{background:#ffc61a;border-color:#ffc61a}
+  .todo.later .what b{font-weight:500}
+  .todo .tag{font-size:12.5px;color:#c9d4e6;border:1px solid rgba(255,255,255,.3);border-radius:20px;padding:4px 10px;white-space:nowrap}
+  .clear{padding:10px 0 4px;font-size:16px}
+  .clear span{color:#c9d4e6;font-size:13.5px;display:block}
+  .starts{display:flex;gap:8px;flex-wrap:wrap;margin-top:14px;padding-top:14px;border-top:1px solid rgba(255,255,255,.16)}
+  .starts button{background:transparent;color:#fff;border-color:rgba(255,255,255,.45)}
+  .starts button:hover{border-color:#fff;background:rgba(255,255,255,.08)}
+  .next button:focus-visible{outline-color:#fff}
+
+  .banner{background:var(--amber-soft);border:1px solid #f0d58a;color:#4a2f00;border-radius:10px;padding:10px 14px;margin-bottom:16px;display:flex;gap:12px;align-items:center;flex-wrap:wrap}
+  .banner span{flex:1;min-width:220px}
+
+  /* ---- assignment cards ---- */
+  .card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px 18px 14px;margin-bottom:12px}
+  .card .top{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+  .card .name{font-size:17px;font-weight:700;letter-spacing:-.01em;margin-right:auto}
+  .chip{font-size:12.5px;padding:3px 10px;border-radius:20px;background:var(--soft);color:var(--muted);white-space:nowrap}
+  .chip.you{background:var(--amber-soft);color:var(--amber)}
+  .chip.done{background:var(--teal-soft);color:var(--teal)}
+  .chip.paper{background:#ecebfb;color:#4b3fb5}
+  .track{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));row-gap:12px;margin:16px 0 14px}
+  .step{position:relative;padding:22px 10px 0 0;font-size:12.5px;color:var(--muted);min-height:58px}
+  .step::before{content:"";position:absolute;top:6px;left:0;right:0;height:2px;background:var(--line)}
+  .step:last-child::before{display:none}
+  .step::after{content:"";position:absolute;top:0;left:0;width:14px;height:14px;border-radius:50%;background:#fff;border:2px solid #b8c2d1}
+  .step b{display:block;font-size:13px;color:var(--ink);font-weight:600}
+  .step.done::before{background:var(--teal)}
+  .step.done::after{background:var(--teal);border-color:var(--teal)}
+  .step.now::after{background:var(--signal);border-color:var(--signal);box-shadow:0 0 0 4px var(--amber-soft)}
+  .step.now{color:var(--amber)}
+  .step.click{cursor:pointer;border-radius:6px}
+  .step.click:hover b{text-decoration:underline}
+  .actions{display:flex;gap:6px 14px;flex-wrap:wrap;align-items:center}
+  .actions .spacer{flex:1}
+  .facts{color:var(--muted);font-size:13.5px}
+  .wait{background:var(--soft);color:var(--ink);border-radius:8px;padding:8px 12px;font-size:13.5px}
+  .empty{color:var(--muted);padding:34px 20px;text-align:center;background:#fff;border-radius:12px;border:1px dashed #b8c2d1}
+  details.older{margin-top:16px}
+  details.older summary{cursor:pointer;color:var(--muted);font-size:14px;padding:6px 0}
+  details.older .card{background:#f8f9fb}
+
+  /* ---- dialogs ---- */
+  .modal{position:fixed;inset:0;background:rgba(15,23,42,.5);display:flex;align-items:center;justify-content:center;z-index:20;padding:16px}
   .modal[hidden]{display:none}
-  .dialog{background:#fff;border-radius:14px;width:560px;max-width:100%;max-height:90vh;overflow:auto;padding:20px 22px;box-shadow:0 10px 40px rgba(0,0,0,.2)}
-  .dialog h3{margin:0 0 10px;font-size:17px}
+  .dialog{background:#fff;border-radius:14px;width:560px;max-width:100%;max-height:90vh;overflow:auto;padding:22px 24px;box-shadow:0 18px 50px rgba(15,23,42,.28)}
+  .dialog.wide{width:860px}
+  .dialog h3{font-size:18px;margin-bottom:12px;letter-spacing:-.01em}
   .dialog p{margin:0 0 10px;line-height:1.5;white-space:pre-wrap}
-  .dialog label{display:block;font-weight:bold;margin:12px 0 4px;font-size:13px}
-  .dialog select,.dialog input,.dialog textarea{width:100%;font-size:14px;padding:8px;border:1px solid var(--line);border-radius:8px;font-family:inherit}
-  .dialog .row{display:flex;gap:8px;justify-content:flex-end;margin-top:16px;flex-wrap:wrap}
-  .dialog .err{color:var(--red);font-weight:bold;min-height:18px;margin-top:8px}
-  .dialog a{color:var(--blue);font-weight:bold}
+  .dialog label{display:block;font-weight:600;margin:12px 0 4px;font-size:13.5px}
+  .dialog select,.dialog input,.dialog textarea{width:100%;font:inherit;font-size:14.5px;padding:8px 10px;border:1px solid #b8c2d1;border-radius:8px;background:#fff;color:var(--ink)}
+  .dialog input[type=checkbox]{width:auto}
+  .dialog .row{display:flex;gap:8px;justify-content:flex-end;margin-top:18px;flex-wrap:wrap}
+  .dialog .err{color:var(--red);font-weight:600;min-height:18px;margin-top:8px;font-size:13.5px}
+  .dialog a{color:var(--navy);font-weight:600}
   .dialog hr{border:0;border-top:1px solid var(--line);margin:16px 0}
-  .spin{display:inline-block;width:16px;height:16px;border:3px solid var(--blue-soft);border-top-color:var(--blue);border-radius:50%;animation:s 1s linear infinite;vertical-align:-3px;margin-right:8px}
+  .dialog .hint{color:var(--muted);font-size:13px}
+  .spin{display:inline-block;width:16px;height:16px;border:3px solid var(--blue-soft);border-top-color:var(--navy);border-radius:50%;animation:s 1s linear infinite;vertical-align:-3px;margin-right:8px}
   @keyframes s{to{transform:rotate(360deg)}}
+  @media (prefers-reduced-motion:reduce){.spin{animation-duration:3s}}
+
+  /* ---- settings ---- */
+  .set{display:grid;grid-template-columns:170px 1fr;gap:22px;min-height:380px}
+  .set nav{display:flex;flex-direction:column;gap:2px;border-right:1px solid var(--line);padding-right:12px}
+  .set nav button{border:0;text-align:left;padding:8px 10px;border-radius:8px;background:none}
+  .set nav button:hover{background:var(--soft)}
+  .set nav button.on{background:var(--blue-soft);font-weight:700;color:var(--navy)}
+  .set .pane h4{margin:0 0 6px;font-size:16px}
+  .set .pane > p.hint{margin-bottom:12px}
+  .hc{display:grid;grid-template-columns:76px 1fr auto;gap:4px 12px;align-items:start;padding:11px 0;border-top:1px solid var(--line)}
+  .hc:first-of-type{border-top:0}
+  .hc .st{font-size:12.5px;font-weight:700;border-radius:20px;padding:3px 0;text-align:center}
+  .hc .st.good{background:var(--teal-soft);color:var(--teal)}
+  .hc .st.warn{background:var(--amber-soft);color:var(--amber)}
+  .hc .st.bad{background:var(--red-soft);color:var(--red)}
+  .hc .st.note{background:var(--soft);color:var(--muted)}
+  .hc b{display:block}
+  .hc span.t{color:var(--muted);font-size:13.5px;white-space:pre-wrap}
+  @media (max-width:640px){.set{grid-template-columns:1fr}.set nav{flex-direction:row;flex-wrap:wrap;border-right:0;border-bottom:1px solid var(--line);padding:0 0 10px}.track{grid-template-columns:repeat(3,minmax(0,1fr))}.step:nth-child(3)::before{display:none}.todo{flex-wrap:wrap}}
+
+  /* ---- little messages ---- */
+  #toasts{position:fixed;left:20px;bottom:20px;z-index:40;display:grid;gap:8px;max-width:min(420px,calc(100vw - 40px))}
+  .toast{background:var(--ink);color:#fff;border-radius:10px;padding:10px 14px;font-size:14px;box-shadow:0 8px 24px rgba(15,23,42,.3)}
+  .toast.bad{background:var(--red)}
+
   .view{position:fixed;inset:0;background:#fff;z-index:15;display:flex;flex-direction:column}
   .view[hidden]{display:none}
-  .view .bar{display:flex;align-items:center;gap:12px;padding:8px 14px;border-bottom:1px solid var(--line)}
+  .view .vbar{display:flex;align-items:center;gap:12px;padding:8px 14px;border-bottom:1px solid var(--line)}
   .view iframe{flex:1;border:0;width:100%}
 </style></head>
 <body>
-<header>
-  <h1>Student Work Anonymizer</h1>
-  <span class="ver" id="ver"></span>
-  <span class="chip" id="canvasChip">Canvas</span>
-  <span class="chip" id="autoChip">Auto-run</span>
-  <button class="small" id="settingsBtn" type="button">Settings</button>
-</header>
-<main>
-  <div class="start">
-    <button class="tile" id="tPull" type="button"><b>Get projects from Canvas</b><span>Pull new and late submissions for an assignment.</span></button>
-    <button class="tile" id="tPaper" type="button"><b>Paper test or quiz</b><span>Upload the class scan and the answer key, then match names.</span></button>
-    <button class="tile" id="tClean" type="button"><b>Get the Inbox ready now</b><span>Turn new work into coded files for you to check for names (auto-run does this every 10 minutes).</span></button>
+<header class="bar"><div class="in">
+  <div class="brand">
+    <span class="mark" aria-hidden="true"><i></i><i></i><i></i></span>
+    <div><h1>Student Work Anonymizer</h1><span class="ver" id="ver"></span></div>
   </div>
+  <button class="pill" id="canvasChip" type="button">Canvas</button>
+  <button class="pill" id="autoChip" type="button">Auto-run</button>
+  <button class="small" id="refresh" type="button">Refresh</button>
+  <button class="small" id="settingsBtn" type="button">Settings</button>
+</div></header>
+<main>
   <div id="update"></div>
-  <div id="loose"></div>
-  <h2>Your assignments <button class="small" id="refresh" type="button">Refresh</button></h2>
-  <div id="list"><div class="empty"><span class="spin"></span>Loading...</div></div>
+  <section class="next" aria-labelledby="nextH">
+    <div class="nextHead"><h2 id="nextH">Up next</h2><span class="stamp" id="stamp"></span></div>
+    <div id="next"><div class="clear"><span class="spin"></span>Checking your folders...</div></div>
+    <div class="starts">
+      <button id="tPull" type="button">Get projects from Canvas</button>
+      <button id="tClean" type="button" title="Turns new work in the Inbox into coded files for you to check for names. Auto-run does this every 10 minutes.">Get files ready</button>
+      <button id="tPaper" type="button">Paper test or quiz</button>
+    </div>
+  </section>
+  <section aria-labelledby="listH">
+    <h2 id="listH">Assignments</h2>
+    <div id="list"><div class="empty"><span class="spin"></span>Loading...</div></div>
+    <details class="older" id="older" hidden><summary id="olderSum"></summary><div id="oldList"></div></details>
+  </section>
 </main>
 
-<div class="modal" id="modal" hidden><div class="dialog" id="dialog"></div></div>
-<div class="view" id="view" hidden><div class="bar"><button id="viewBack" type="button">&#8592; Back to home</button><b id="viewTitle"></b></div><iframe id="frame" title="Window"></iframe></div>
+<div id="toasts" aria-live="polite"></div>
+<div class="modal" id="modal" hidden><div class="dialog" id="dialog" role="dialog" aria-modal="true"></div></div>
+<div class="view" id="view" hidden><div class="vbar"><button id="viewBack" type="button">&#8592; Back to home</button><b id="viewTitle"></b></div><iframe id="frame" title="Window"></iframe></div>
 
 <script>
 var $ = function(id){ return document.getElementById(id); };
 function el(tag, cls, text){ var e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined) e.textContent = text; return e; }
 function call(fn){ var args = Array.prototype.slice.call(arguments, 1); return new Promise(function(ok, no){ var r = google.script.run.withSuccessHandler(ok).withFailureHandler(no); r[fn].apply(r, args); }); }
+function rpc(name, args){ return call('rpc', name, args || []); }
 function errText(e){ return (e && e.message) ? e.message : String(e); }
+function plural(count, word, many){ return count + ' ' + (count === 1 ? word : (many || word + 's')); }
 var ST = null;
-var CACHED = /*CACHED_STATUS*/null;   // version 17: what the page showed last time, so it opens right away
+var CACHED = /*CACHED_STATUS*/null;   // what the page showed last time, so it opens right away
+var STAMP = '';
 
-/* ---------- dialogs ---------- */
-function openDialog(title){ var d = $('dialog'); d.innerHTML = ''; d.appendChild(el('h3', '', title)); $('modal').hidden = false; return d; }
-function closeDialog(){ $('modal').hidden = true; }
-function buttons(d, list){ var r = el('div', 'row'); list.forEach(function(b){ var x = el('button', b.cls || '', b.label); x.type = 'button'; x.onclick = b.fn; r.appendChild(x); }); d.appendChild(r); return r; }
-function busy(title, text){ var d = openDialog(title); var p = el('p'); var s = el('span', 'spin'); p.appendChild(s); p.appendChild(document.createTextNode(text || 'Working...')); d.appendChild(p); return p; }
+/* ---------- dialogs and little messages ---------- */
+var DLG_BUSY = false;   // a job is running: Esc and clicking outside don't close it
+function openDialog(title, wide){
+  var d = $('dialog'); d.innerHTML = ''; d.className = 'dialog' + (wide ? ' wide' : ''); d.style.width = '';
+  d.appendChild(el('h3', '', title)); d.setAttribute('aria-label', title);
+  $('modal').hidden = false; DLG_BUSY = false;
+  return d;
+}
+function closeDialog(){ $('modal').hidden = true; DLG_BUSY = false; }
+function buttons(d, list){ var r = el('div', 'row'); list.forEach(function(b){ var x = el('button', b.cls || '', b.label); x.type = 'button'; x.onclick = b.fn; r.appendChild(x); }); d.appendChild(r); var go = r.querySelector('.go'); if (go) { try { go.focus(); } catch (e) {} } return r; }
+function busy(title, text){ var d = openDialog(title); DLG_BUSY = true; var p = el('p'); var s = el('span', 'spin'); p.appendChild(s); p.appendChild(document.createTextNode(text || 'Working...')); d.appendChild(p); return p; }
 function showResult(title, r, links){
   var d = openDialog(title);
   if (r && r.ok === false) { var e = el('p'); e.style.color = 'var(--red)'; e.textContent = r.error; d.appendChild(e); }
@@ -5731,6 +5927,15 @@ function showResult(title, r, links){
   buttons(d, [{ label: 'OK', cls: 'go', fn: function(){ closeDialog(); refresh(); } }]);
 }
 function fail(title){ return function(e){ showResult(title, { ok: false, error: errText(e) }); }; }
+function toast(text, bad){
+  var t = el('div', 'toast' + (bad ? ' bad' : ''), text); $('toasts').appendChild(t);
+  setTimeout(function(){ t.remove(); }, bad ? 9000 : 4500);
+}
+document.addEventListener('keydown', function(e){
+  if (e.key !== 'Escape') return;
+  if (!$('modal').hidden) { if (!DLG_BUSY) closeDialog(); return; }
+});
+$('modal').addEventListener('mousedown', function(e){ if (e.target === $('modal') && !DLG_BUSY) closeDialog(); });
 
 /* A dropdown of assignments: the Canvas list, or names already used */
 function pickAssignment(title, intro, okLabel, useCanvas, done){
@@ -5795,7 +6000,7 @@ function paper(){
 function clean(looseRun, rounds, after){
   rounds = rounds || 0;
   var token = String(Date.now()) + Math.random().toString(36).slice(2);
-  busy(after ? 'Get projects from Canvas' : 'Clean the Inbox', rounds ? 'Still working (Google makes the tool take breaks on big batches)...'
+  busy(after ? 'Get projects from Canvas' : 'Get files ready', rounds ? 'Still working (Google makes the tool take breaks on big batches)...'
     : after ? 'Pulled. Now getting the files ready for you to check for names. This can take a few minutes...' : 'Getting the files ready for you to check for names. This can take a few minutes...');
   var handle = function(r){
     if (!r || r.ok === undefined) return poll(token, 0).then(handle);
@@ -5806,14 +6011,14 @@ function clean(looseRun, rounds, after){
       (r.assignments || []).forEach(function(n){ var o = el('option', '', n); o.value = n; sel.appendChild(o); });
       d.appendChild(sel); d.appendChild(el('label', '', 'Or a new name:')); var t = el('input'); d.appendChild(t);
       var err = el('div', 'err'); d.appendChild(err);
-      buttons(d, [{ label: 'Cancel', fn: closeDialog }, { label: 'Clean them', cls: 'go', fn: function(){ var v = t.value.trim() || sel.value; if (!v) { err.textContent = 'Choose an assignment first.'; return; } clean(v); } }]);
+      buttons(d, [{ label: 'Cancel', fn: closeDialog }, { label: 'Get them ready', cls: 'go', fn: function(){ var v = t.value.trim() || sel.value; if (!v) { err.textContent = 'Choose an assignment first.'; return; } clean(v); } }]);
       return;
     }
     if (r.more && rounds < 15) return clean(looseRun, rounds + 1, after);
     if (after) return pulledAndReady(after.pulled, r);
-    showResult('Clean the Inbox', r);
+    showResult('Get files ready', r);
   };
-  call('webProcess', token, looseRun || '').then(handle).catch(function(e){ poll(token, 0).then(function(r){ if (r) handle(r); else fail('Clean the Inbox')(e); }); });
+  call('webProcess', token, looseRun || '').then(handle).catch(function(e){ poll(token, 0).then(function(r){ if (r) handle(r); else fail('Get files ready')(e); }); });
 }
 /* Version 29: one result for Pull and getting ready, with a button straight into Check names */
 function pulledAndReady(pulled, r){
@@ -5828,7 +6033,7 @@ function pulledAndReady(pulled, r){
   buttons(d, list);
 }
 function poll(token, n){
-  return new Promise(function(res){ setTimeout(res, 3000); }).then(function(){ return call('webResult', token); }).then(function(r){ if (r || n >= 120) return r || { ok: false, error: 'Google stopped this run before it finished (each run can only take 6 minutes). Click Clean the Inbox again to keep going. A file that stops Google 3 times is set aside for you, so the rest still get cleaned.' }; return poll(token, n + 1); });
+  return new Promise(function(res){ setTimeout(res, 3000); }).then(function(){ return call('webResult', token); }).then(function(r){ if (r || n >= 120) return r || { ok: false, error: 'Google stopped this run before it finished (each run can only take 6 minutes). Click Get files ready again to keep going. A file that stops Google 3 times is set aside for you, so the rest still get cleaned.' }; return poll(token, n + 1); });
 }
 function send(a){
   var go = function(v){ confirmable('Send grades to Canvas', 'webSend', v, 0); };
@@ -5920,7 +6125,7 @@ function uploadScan(run){
 function curveDialog(a){
   var d = openDialog('Square root curve: ' + a.run);
   if (a.curved) {
-    d.appendChild(el('p', '', a.curved + ' score' + (a.curved === 1 ? ' is' : 's are') + ' curved. Each student\u2019s feedback shows the raw score and the curved one.'));
+    d.appendChild(el('p', '', a.curved + ' score' + (a.curved === 1 ? ' is' : 's are') + ' curved. Each student’s feedback shows the raw score and the curved one.'));
     d.appendChild(el('p', '', 'Undo puts the raw scores back. Canvas never lowers a grade it already has, so if the curved grades were sent, change those in Canvas by hand.'));
     var list = [{ label: 'Cancel', fn: closeDialog }];
     if (a.curved < a.tests) list.push({ label: 'Curve the rest', fn: function(){ runCurve(a, true); } });
@@ -5928,11 +6133,11 @@ function curveDialog(a){
     buttons(d, list);
     return;
   }
-  d.appendChild(el('p', '', 'Each score becomes the total times the square root of (score \u00f7 total). Low scores go up the most, nobody goes down, the order stays the same, and only a perfect score is 100%.'));
+  d.appendChild(el('p', '', 'Each score becomes the total times the square root of (score ÷ total). Low scores go up the most, nobody goes down, the order stays the same, and only a perfect score is 100%.'));
   var t = el('p'); t.style.color = 'var(--muted)';
   t.textContent = 'Out of 16: 4 becomes 8 (25% to 50%), 6.5 becomes 10.2 (41% to 64%), 12 becomes 13.9 (75% to 87%), 16 stays 16.';
   d.appendChild(t);
-  d.appendChild(el('p', '', 'The feedback shows both, like \u201cRaw 6.5/16, curved to 10.2/16.\u201d Review choices and mark changes still work after the curve: they change the raw score and the curve follows. You can undo it any time before you send.'));
+  d.appendChild(el('p', '', 'The feedback shows both, like “Raw 6.5/16, curved to 10.2/16.” Review choices and mark changes still work after the curve: they change the raw score and the curve follows. You can undo it any time before you send.'));
   buttons(d, [{ label: 'Cancel', fn: closeDialog }, { label: 'Curve ' + a.tests + ' score' + (a.tests === 1 ? '' : 's'), cls: 'go', fn: function(){ runCurve(a, true); } }]);
 }
 function runCurve(a, on){
@@ -5994,98 +6199,180 @@ function openView(name, title, run){
 function closeView(){ $('view').hidden = true; $('frame').srcdoc = ''; refresh(); }
 $('viewBack').onclick = closeView;
 
+
 /* ---------- settings ---------- */
-function settings(note){
-  var d = openDialog('Settings');
-  if (note) { var n = el('p'); n.style.color = 'var(--amber)'; n.style.fontWeight = 'bold'; n.textContent = note; d.appendChild(n); }
-  d.appendChild(el('p', '', ST && ST.canvas ? 'Canvas is connected (' + ST.canvasBase + ').' : 'Canvas is not connected.'));
-  d.appendChild(el('label', '', 'Canvas web address'));
-  var base = el('input'); base.value = (ST && ST.canvasBase) || 'https://ktufsd.instructure.com'; d.appendChild(base);
-  d.appendChild(el('label', '', 'Canvas access token'));
-  var tok = el('input'); tok.type = 'password'; tok.placeholder = 'In Canvas: Account > Settings > + New Access Token'; d.appendChild(tok);
-  var msg = el('div', 'err'); d.appendChild(msg);
-  var r1 = buttons(d, [{ label: 'Disconnect', cls: 'danger', fn: function(){ call('webDisconnectCanvas').then(function(r){ msg.style.color = 'var(--green)'; msg.textContent = r.text; refresh(); }); } },
-    { label: 'Connect', cls: 'go', fn: function(){ msg.style.color = ''; msg.textContent = 'Checking...'; call('webConnectCanvas', base.value, tok.value).then(function(r){ tok.value = ''; msg.style.color = r.ok ? 'var(--green)' : ''; msg.textContent = r.ok ? r.text : r.error; refresh(); }).catch(function(e){ msg.textContent = errText(e); }); } }]);
-  r1.style.justifyContent = 'flex-start';
-  d.appendChild(el('p', '', 'The token is saved only in your own Google account. Never paste it anywhere else, including chats with Rowan.')).style.cssText = 'color:var(--muted);font-size:12px;margin-top:8px';
-  d.appendChild(el('hr'));
-  var lab = el('label'); var cb = el('input'); cb.type = 'checkbox'; cb.style.width = 'auto'; cb.checked = !!(ST && ST.autoRun);
-  lab.appendChild(cb); lab.appendChild(document.createTextNode(' Auto-run: clean the Inbox every 10 minutes'));
-  d.appendChild(lab);
-  var am = el('div', 'err'); am.style.color = 'var(--green)'; d.appendChild(am);
-  cb.onchange = function(){ am.textContent = 'Saving...'; call('webAutoRun', cb.checked).then(function(r){ am.textContent = r.text; refresh(); }); };
-  d.appendChild(el('hr'));
-  /* version 24: your classes */
-  d.appendChild(el('label', '', 'Your classes'));
-  d.appendChild(el('p', '', 'Tick the classes you teach. Only these show in the assignment lists, and Update roster adds their students.')).style.cssText = 'color:var(--muted);font-size:13px;margin:0 0 6px';
-  var cbox = el('div'); cbox.style.cssText = 'border:1px solid var(--line);border-radius:8px;padding:6px 10px;max-height:220px;overflow:auto';
-  cbox.appendChild(el('div', '', 'Loading your Canvas classes...')).style.color = 'var(--muted)';
-  d.appendChild(cbox);
-  var cmsg = el('div', 'err'); d.appendChild(cmsg);
+var SET_TABS = [['canvas', 'Canvas'], ['classes', 'Your classes'], ['roster', 'Class list'], ['auto', 'Auto-run'], ['privacy', 'Privacy check'], ['folders', 'Folders'], ['about', 'About']];
+function settings(note, tab){
+  var d = openDialog('Settings', true);
+  if (note) { var nt = el('p'); nt.style.color = 'var(--amber)'; nt.style.fontWeight = '600'; nt.textContent = note; d.appendChild(nt); }
+  var wrap = el('div', 'set'), nav = el('nav'), pane = el('div', 'pane');
+  wrap.appendChild(nav); wrap.appendChild(pane); d.appendChild(wrap);
+  var tabs = {};
+  function show(k){
+    Object.keys(tabs).forEach(function(x){ tabs[x].className = x === k ? 'on' : ''; });
+    pane.innerHTML = '';
+    ({ canvas: paneCanvas, classes: paneClasses, roster: paneRoster, auto: paneAuto, privacy: panePrivacy, folders: paneFolders, about: paneAbout })[k](pane);
+  }
+  SET_TABS.forEach(function(t){ var b = el('button', '', t[1]); b.type = 'button'; b.onclick = function(){ show(t[0]); }; nav.appendChild(b); tabs[t[0]] = b; });
+  buttons(d, [{ label: 'Close', fn: function(){ closeDialog(); refresh(); } }]);
+  show(tab || 'canvas');
+}
+function head(pane, title, hint){ pane.appendChild(el('h4', '', title)); if (hint) pane.appendChild(el('p', 'hint', hint)); }
+function rowLeft(pane, list){ var r = buttons(pane, list); r.style.justifyContent = 'flex-start'; r.style.marginTop = '12px'; return r; }
+
+function paneCanvas(p){
+  head(p, 'Canvas', ST && ST.canvas ? 'Connected to ' + ST.canvasBase + '.' : 'Not connected. Connect to pull work and send grades without downloading anything.');
+  p.appendChild(el('label', '', 'Canvas web address'));
+  var base = el('input'); base.value = (ST && ST.canvasBase) || 'https://ktufsd.instructure.com'; p.appendChild(base);
+  p.appendChild(el('label', '', 'Canvas access token'));
+  var tok = el('input'); tok.type = 'password'; tok.autocomplete = 'off'; tok.placeholder = 'In Canvas: Account > Settings > + New Access Token'; p.appendChild(tok);
+  var msg = el('div', 'err'); p.appendChild(msg);
+  rowLeft(p, [
+    { label: 'Connect', cls: 'go', fn: function(){ msg.style.color = ''; msg.textContent = 'Checking...'; call('webConnectCanvas', base.value, tok.value).then(function(r){ tok.value = ''; msg.style.color = r.ok ? 'var(--green)' : ''; msg.textContent = r.ok ? r.text : r.error; refresh(); }).catch(function(e){ msg.textContent = errText(e); }); } },
+    { label: 'Disconnect', cls: 'danger', fn: function(){ call('webDisconnectCanvas').then(function(r){ msg.style.color = 'var(--green)'; msg.textContent = r.text; refresh(); }).catch(function(e){ msg.textContent = errText(e); }); } }]);
+  p.appendChild(el('p', 'hint', 'The token is saved only in your own Google account. Give it an end date (the last day of school) when you make it, and never paste it anywhere else, including chats with Rowan.')).style.marginTop = '14px';
+}
+
+function paneClasses(p){
+  head(p, 'Your classes', 'Tick the classes you teach. Only these show in the assignment lists, and Update class list adds their students.');
+  var cbox = el('div'); cbox.style.cssText = 'border:1px solid var(--line);border-radius:8px;padding:6px 12px;max-height:240px;overflow:auto';
+  cbox.appendChild(el('div', 'hint', 'Loading your Canvas classes...'));
+  p.appendChild(cbox);
+  var cmsg = el('div', 'err'); p.appendChild(cmsg);
   var cchecks = [];
-  call('rpc', 'webCourseList', []).then(function(r){
+  rpc('webCourseList').then(function(r){
     cbox.innerHTML = '';
-    if (!r || !r.ok) { cbox.appendChild(el('div', '', (r && r.error) || 'Could not load your classes.')).style.color = 'var(--muted)'; return; }
-    if (!r.courses.length) { cbox.appendChild(el('div', '', 'Canvas shows no classes where you are a teacher.')).style.color = 'var(--muted)'; return; }
+    if (!r || !r.ok) { cbox.appendChild(el('div', 'hint', (r && r.error) || 'Could not load your classes.')); return; }
+    if (!r.courses.length) { cbox.appendChild(el('div', 'hint', 'Canvas shows no classes where you are a teacher.')); return; }
     r.courses.forEach(function(c){
-      var lab = el('label'); lab.style.cssText = 'display:flex;gap:8px;align-items:center;font-weight:normal;margin:6px 0';
-      var cb = el('input'); cb.type = 'checkbox'; cb.style.width = 'auto'; cb.checked = c.shown; cb.value = c.id;
+      var lab = el('label'); lab.style.cssText = 'display:flex;gap:8px;align-items:center;font-weight:normal;margin:7px 0';
+      var cb = el('input'); cb.type = 'checkbox'; cb.checked = c.shown; cb.value = c.id;
       lab.appendChild(cb);
       lab.appendChild(document.createTextNode(c.name + (c.term ? ' (' + c.term + ')' : '') + (c.students !== null ? ', ' + c.students + ' students' : '')));
       cbox.appendChild(lab); cchecks.push(cb);
     });
-    if (!r.chosen) { cmsg.style.color = 'var(--amber)'; cmsg.textContent = 'All your Canvas classes show right now. Untick the ones that aren\u2019t yours, then Save classes.'; }
-  }).catch(function(e){ cbox.innerHTML = ''; cbox.appendChild(el('div', '', errText(e))); });
-  var rc = buttons(d, [{ label: 'Save classes', fn: function(){
+    if (!r.chosen) { cmsg.style.color = 'var(--amber)'; cmsg.textContent = 'All your Canvas classes show right now. Untick the ones that aren’t yours, then Save classes.'; }
+  }).catch(function(e){ cbox.innerHTML = ''; cbox.appendChild(el('div', 'hint', errText(e))); });
+  rowLeft(p, [{ label: 'Save classes', cls: 'go', fn: function(){
     var ids = cchecks.filter(function(x){ return x.checked; }).map(function(x){ return x.value; });
     if (!cchecks.length) return;
     if (!ids.length) { cmsg.style.color = ''; cmsg.textContent = 'Tick at least one class.'; return; }
     cmsg.style.color = ''; cmsg.textContent = 'Saving...';
-    call('rpc', 'webSaveCourses', [ids]).then(function(r){ cmsg.style.color = 'var(--green)'; cmsg.textContent = r.text; }).catch(function(e){ cmsg.textContent = errText(e); });
+    rpc('webSaveCourses', [ids]).then(function(r){ cmsg.style.color = 'var(--green)'; cmsg.textContent = r.text; }).catch(function(e){ cmsg.textContent = errText(e); });
   } }]);
-  rc.style.justifyContent = 'flex-start';
-  d.appendChild(el('label', '', 'Update roster from Canvas'));
-  d.appendChild(el('p', '', 'Adds new students from the classes ticked above. To add another course just once, paste a link to any page in it.')).style.cssText = 'color:var(--muted);font-size:13px';
-  var links = el('textarea'); links.rows = 2; d.appendChild(links);
-  var rm = el('div', 'err'); d.appendChild(rm);
-  var r2 = buttons(d, [{ label: 'Update roster', fn: function(){ rm.style.color = ''; rm.textContent = 'Updating...'; call('webUpdateRoster', links.value).then(function(r){ rm.style.color = r.ok ? 'var(--green)' : ''; rm.textContent = r.ok ? r.text : r.error; }).catch(function(e){ rm.textContent = errText(e); }); } }]);
-  r2.style.justifyContent = 'flex-start';
-  var cl = buttons(d, [{ label: 'Class list (nicknames to hide)', fn: rosterDialog }]); cl.style.justifyContent = 'flex-start';
-  d.appendChild(el('hr'));
-  if (ST) {
-    var lk = el('p'); [['The Sheet', ST.links.sheet], ['1 Inbox', ST.links.inbox], ['2 Ready for Claude', ST.links.ready], ['3 Processed originals (PRIVATE)', ST.links.done], ['Claude Grades Sheet', ST.links.grades]].forEach(function(x){ if (!x[1]) return; var a = el('a', '', x[0]); a.href = x[1]; a.target = '_blank'; a.style.marginRight = '14px'; lk.appendChild(a); });
-    d.appendChild(lk);
+}
+
+function paneRoster(p){
+  head(p, 'Class list', 'The names the tool looks for when it suggests boxes. Add nicknames a student goes by (commas between several). Tick "full name only" when a first or last name is also a common word (Moon, Star, Will, Hope). Changes save on their own.');
+  var top = el('div'); top.style.cssText = 'display:flex;gap:8px;align-items:center;flex-wrap:wrap';
+  var q = el('input'); q.placeholder = 'Search the class list'; q.style.flex = '1'; top.appendChild(q);
+  var up = el('button', 'small', 'Update from Canvas'); up.type = 'button'; top.appendChild(up);
+  p.appendChild(top);
+  var rm = el('div', 'err'); p.appendChild(rm);
+  var t = el('div'); t.style.cssText = 'margin-top:6px;max-height:44vh;overflow:auto;border:1px solid var(--line);border-radius:8px';
+  t.appendChild(el('div', 'hint', 'Loading...')).style.padding = '10px';
+  p.appendChild(t);
+  var rows = [];
+  function load(){
+    call('webRosterList').then(function(list){
+      t.innerHTML = ''; rows = [];
+      if (!list.length) { t.appendChild(el('div', 'hint', 'No students yet. Click Update from Canvas.')).style.padding = '10px'; return; }
+      list.forEach(function(s){
+        var r = el('div'); r.style.cssText = 'display:grid;grid-template-columns:1fr 1fr 130px;gap:8px;align-items:center;padding:6px 10px;border-bottom:1px solid var(--line)';
+        r.appendChild(el('span', '', s.name));
+        var nk = el('input'); nk.value = s.nick; nk.placeholder = 'nicknames'; nk.setAttribute('aria-label', 'Nicknames for ' + s.name); r.appendChild(nk);
+        var l = el('label'); l.style.cssText = 'font-weight:normal;margin:0;font-size:13px;display:flex;gap:6px;align-items:center'; var c = el('input'); c.type = 'checkbox'; c.checked = s.full; l.appendChild(c); l.appendChild(document.createTextNode('full name only')); r.appendChild(l);
+        var saveRow = function(){ call('webRosterSave', s.row, s.id, nk.value, c.checked).then(function(x){ r.style.background = x.ok ? 'var(--green-soft)' : 'var(--red-soft)'; if (!x.ok) toast(x.error, true); setTimeout(function(){ r.style.background = ''; }, 900); }).catch(function(e){ toast(errText(e), true); }); };
+        nk.onchange = saveRow; c.onchange = saveRow;
+        t.appendChild(r); rows.push({ r: r, name: s.name.toLowerCase() });
+      });
+    }).catch(function(e){ t.innerHTML = ''; t.appendChild(el('div', 'hint', errText(e))).style.padding = '10px'; });
   }
-  buttons(d, [{ label: 'Close', cls: 'go', fn: function(){ closeDialog(); refresh(); } }]);
+  q.oninput = function(){ var v = q.value.toLowerCase(); rows.forEach(function(x){ x.r.style.display = x.name.indexOf(v) > -1 ? '' : 'none'; }); };
+  up.onclick = function(){ rm.style.color = 'var(--muted)'; rm.textContent = 'Updating from Canvas...'; call('webUpdateRoster', '').then(function(r){ rm.style.color = r.ok ? 'var(--green)' : ''; rm.textContent = r.ok ? r.text : r.error; load(); }).catch(function(e){ rm.style.color = ''; rm.textContent = errText(e); }); };
+  load();
 }
 
-/* ---------- class list (version 15) ---------- */
-function rosterDialog(){
-  var d = busy('Class list', 'Loading...');
-  call('webRosterList').then(function(list){
-    var d2 = openDialog('Class list');
-    d2.style.width = '720px';
-    d2.appendChild(el('p', '', 'Add nicknames a student goes by (separate several with commas) so the tool hides those too. Tick "full name only" for a student whose first or last name is also a common word (Moon, Star, Will, Hope). Changes save on their own.'));
-    var q = el('input'); q.placeholder = 'Search'; d2.appendChild(q);
-    var t = el('div'); t.style.cssText = 'margin-top:10px;max-height:50vh;overflow:auto;border:1px solid var(--line);border-radius:8px';
-    d2.appendChild(t);
-    var rows = [];
-    list.forEach(function(s){
-      var r = el('div'); r.style.cssText = 'display:grid;grid-template-columns:1fr 1fr 110px;gap:8px;align-items:center;padding:6px 10px;border-bottom:1px solid var(--line)';
-      r.appendChild(el('span', '', s.name));
-      var n = el('input'); n.value = s.nick; n.placeholder = 'nicknames'; r.appendChild(n);
-      var l = el('label'); l.style.cssText = 'font-weight:normal;margin:0;font-size:13px'; var c = el('input'); c.type = 'checkbox'; c.style.width = 'auto'; c.checked = s.full; l.appendChild(c); l.appendChild(document.createTextNode(' full name only')); r.appendChild(l);
-      var saveRow = function(){ call('webRosterSave', s.row, s.id, n.value, c.checked).then(function(x){ r.style.background = x.ok ? 'var(--green-soft)' : 'var(--red-soft)'; setTimeout(function(){ r.style.background = ''; }, 900); }); };
-      n.onchange = saveRow; c.onchange = saveRow;
-      t.appendChild(r); rows.push({ r: r, name: s.name.toLowerCase() });
-    });
-    q.oninput = function(){ var v = q.value.toLowerCase(); rows.forEach(function(x){ x.r.style.display = x.name.indexOf(v) > -1 ? '' : 'none'; }); };
-    buttons(d2, [{ label: 'Done', cls: 'go', fn: function(){ settings(); } }]);
-  }).catch(fail('Class list'));
+function paneAuto(p){
+  head(p, 'Auto-run', 'Every 10 minutes the tool turns new work waiting in the Inbox folders into coded files for you to check. Nothing goes to Rowan until you check names and commit.');
+  var lab = el('label'); lab.style.cssText = 'display:flex;gap:8px;align-items:center;font-weight:600';
+  var cb = el('input'); cb.type = 'checkbox'; cb.checked = !!(ST && ST.autoRun);
+  lab.appendChild(cb); lab.appendChild(document.createTextNode('Auto-run is on'));
+  p.appendChild(lab);
+  var am = el('div', 'err'); am.style.color = 'var(--green)'; p.appendChild(am);
+  cb.onchange = function(){ am.textContent = 'Saving...'; call('webAutoRun', cb.checked).then(function(r){ am.textContent = r.text; refresh(); }).catch(function(e){ am.style.color = ''; am.textContent = errText(e); }); };
 }
 
-/* ---------- the list ---------- */
-var STEP_NAMES = [['get', 'Get the work'], ['clean', 'Remove names'], ['rowan', 'Rowan grades'], ['review', 'Your review'], ['send', 'Send to Canvas'], ['finish', 'Finish']];
+/* Version 30: who can open what, and whether everything the tool needs is in place */
+function panePrivacy(p){
+  head(p, 'Privacy check', 'Looks at who can open each folder, your Canvas connection, and anything left over that should not be. Names never leave this page.');
+  var box = el('div'); p.appendChild(box);
+  function run(){
+    box.innerHTML = ''; var w = el('p'); w.appendChild(el('span', 'spin')); w.appendChild(document.createTextNode('Checking. This takes a few seconds...')); box.appendChild(w);
+    rpc('webHealth').then(function(r){
+      box.innerHTML = '';
+      if (!r || !r.ok) { box.appendChild(el('p', 'err', (r && r.error) || 'The check did not run.')); return; }
+      var word = { good: 'Good', warn: 'Look', bad: 'Fix', note: 'Note' };
+      r.checks.forEach(function(c){
+        var row = el('div', 'hc');
+        row.appendChild(el('span', 'st ' + c.state, word[c.state] || 'Note'));
+        var mid = el('div'); mid.appendChild(el('b', '', c.title)); var tx = el('span', 't', c.text); mid.appendChild(tx); row.appendChild(mid);
+        var act = el('div');
+        if (c.fix === 'clearTemp') { var b1 = el('button', 'small', 'Delete them'); b1.type = 'button'; b1.onclick = function(){ b1.disabled = true; rpc('webHealthFix', ['clearTemp']).then(function(x){ toast((x && (x.text || x.error)) || 'Done.', x && x.ok === false); run(); }).catch(function(e){ toast(errText(e), true); b1.disabled = false; }); }; act.appendChild(b1); }
+        if (c.fix === 'reclean') { var b2 = el('button', 'small go', 'Re-clean them'); b2.type = 'button'; b2.onclick = function(){ reclean(b2, tx, run); }; act.appendChild(b2); }
+        if (c.fix === 'canvas') { var b3 = el('button', 'small', 'Open Canvas settings'); b3.type = 'button'; b3.onclick = function(){ settings('', 'canvas'); }; act.appendChild(b3); }
+        if (c.url) { var a = el('a', '', 'Open'); a.href = c.url; a.target = '_blank'; act.appendChild(a); }
+        row.appendChild(act); box.appendChild(row);
+      });
+      rowLeft(box, [{ label: 'Check again', fn: run }]);
+    }).catch(function(e){ box.innerHTML = ''; box.appendChild(el('p', 'err', errText(e))); rowLeft(box, [{ label: 'Try again', fn: run }]); });
+  }
+  run();
+}
+/* Rewrites coded files saved by older versions the version 30 way, a few at a time until none are left */
+function reclean(btn, line, after){
+  btn.disabled = true; var total = 0, skipped = 0;
+  (function step(){
+    line.textContent = total ? total + ' re-cleaned so far. Still working...' : 'Working. Keep this page open...';
+    rpc('webReclean').then(function(r){
+      if (!r || !r.ok) { line.textContent = (r && r.error) || 'Re-clean stopped.'; btn.disabled = false; return; }
+      total += r.done || 0; skipped += r.skipped || 0;
+      if (r.left && (r.done || r.skipped)) return step();
+      toast(plural(total, 'file') + ' re-cleaned.' + (skipped ? ' ' + skipped + ' could not be and were left as they are.' : ''));
+      after();
+    }).catch(function(e){ line.textContent = errText(e); btn.disabled = false; });
+  })();
+}
+
+function paneFolders(p){
+  head(p, 'Folders', 'Where everything lives in your school Google Drive. You rarely need these.');
+  if (!ST) { p.appendChild(el('p', 'hint', 'Not loaded yet.')); return; }
+  [['1 Inbox', ST.links.inbox, 'New work waiting to be turned into coded files.'],
+   ['2 Ready for Claude', ST.links.ready, 'Checked, coded files. The only folder Rowan reads.'],
+   ['3 Processed originals (private)', ST.links.done, 'Originals and files waiting for Check names. They have names.'],
+   ['Claude Grades Sheet', ST.links.grades, 'Rowan’s scores and feedback, by code.'],
+   ['The Anonymizer Sheet', ST.links.sheet, 'The class list, the key from codes to names, and the log.']].forEach(function(x){
+    if (!x[1]) return;
+    var r = el('div'); r.style.cssText = 'padding:9px 0;border-top:1px solid var(--line)';
+    var a = el('a', '', x[0]); a.href = x[1]; a.target = '_blank'; r.appendChild(a);
+    r.appendChild(el('div', 'hint', x[2])); p.appendChild(r);
+  });
+}
+
+function paneAbout(p){
+  head(p, 'About', 'Student Work Anonymizer' + (ST && ST.version ? ', version ' + ST.version : '') + '. It runs in your school Google account, and only you can open it.');
+  var line = el('p', 'hint', 'Checking for updates...'); p.appendChild(line);
+  call('webUpdateInfo').then(function(u){
+    if (u && u.ready) { line.textContent = 'Version ' + u.latest + ' is ready. ' + (u.notes || ''); rowLeft(p, [{ label: 'Install version ' + u.latest, cls: 'go', fn: installUpdate }]); }
+    else if (u && u.error) line.textContent = u.error;
+    else line.textContent = 'You have the newest version.';
+    p.appendChild(el('p', 'hint', 'If an update ever looks wrong: open the Anonymizer Sheet and click Anonymizer > Undo the last update.')).style.marginTop = '14px';
+  }).catch(function(e){ line.textContent = errText(e); });
+}
+function rosterDialog(){ settings('', 'roster'); }
+
+/* ---------- the page ---------- */
+var STEP_NAMES = [['get', 'Get the work'], ['clean', 'Check names'], ['rowan', 'Rowan grades'], ['review', 'Your review'], ['send', 'Send to Canvas'], ['finish', 'Finish']];
 function stepState(a){
   var s = {};
   if (a.next === 'old') return s;
@@ -6102,83 +6389,141 @@ function stepState(a){
   return s;
 }
 function stepText(k, a){
-  if (k === 'get') return a.next === 'old' ? 'nothing left' : a.coded ? a.coded + ' student' + (a.coded === 1 ? '' : 's') + (a.extraFiles ? ' (+' + a.extraFiles + ' extra file' + (a.extraFiles === 1 ? '' : 's') + ')' : '') : (a.paper ? 'scan it' : 'pull it');
-  if (k === 'clean' && a.toCheck && !a.inbox) return a.checked ? a.checked + ' of ' + a.toCheck + ' checked' : a.toCheck + ' to check';   // version 28
-  if (k === 'clean') return a.toMatch ? a.toMatch + ' pages to match' : (a.inbox || a.scans) ? 'waiting' : a.toBuild ? 'saving' : (a.held ? a.held + ' held' : '');
+  if (k === 'get') return a.next === 'old' ? 'nothing left' : a.coded ? plural(a.coded, 'student') + (a.extraFiles ? ' (+' + plural(a.extraFiles, 'extra file') + ')' : '') : (a.paper ? 'scan it' : (a.inbox || a.toCheck ? 'pulled' : 'pull it'));
+  if (k === 'clean' && a.toCheck && !a.inbox) return (a.checked ? a.checked + ' of ' + a.toCheck + ' checked' : a.toCheck + ' to check') + (a.heldNames ? ', ' + a.heldNames + ' held' : '');
+  if (k === 'clean') return a.toMatch ? a.toMatch + ' pages to match' : (a.inbox || a.scans) ? plural(a.inbox || a.scans, 'file') + ' to get ready' : a.toBuild ? 'saving' : (a.held ? a.held + ' held' : '');
   if (k === 'rowan') return a.toGrade ? a.toGrade + ' to grade' : (a.graded ? a.graded + ' graded' : '');
   if (k === 'review') return a.review ? a.review + ' waiting' : '';
-  if (k === 'send') return a.toSend ? a.toSend + ' to send' : (a.graded ? 'all sent (click to send again)' : '');
+  if (k === 'send') return a.toSend ? a.toSend + ' to send' : (a.graded ? 'all sent' : '');
   return '';
+}
+var CHIP = { clean: ['New files', ''], check: ['Needs you', 'you'], match: ['Needs you', 'you'], rowan: ['Waiting for Rowan', ''], review: ['Needs you', 'you'], send: ['Ready to send', 'you'], finish: ['All sent', 'done'], get: ['Not started', ''], old: ['Old run', ''] };
+function checkNames(a){ openView('check', 'Check names: ' + a.run, a.run); }
+function review(){ openView('review', 'Review what Rowan was not sure about'); }
+function seeWork(a){ openView('viewer', a.run, a.run); }
+
+/* What needs you, most urgent first: [{ title, sub, label, fn }] (no label = waiting on someone else) */
+function nextItems(){
+  var out = [];
+  if (ST.looseFiles) out.push({ title: 'Files are sitting loose in the Inbox', sub: 'Say which assignment they belong to', label: 'Get files ready', fn: function(){ clean(); } });
+  ST.assignments.forEach(function(a){
+    if (a.next === 'old') return;
+    if (a.inbox || a.scans || a.toBuild) out.push({ title: plural(a.inbox || a.scans || a.toBuild, 'new file') + ' to get ready', sub: a.run, label: 'Get files ready', fn: function(){ clean(); } });
+    if (a.toMatch) out.push({ title: a.toMatch + ' scanned pages to match to students', sub: a.run, label: 'Match names', fn: function(){ openView('match', 'Match names and remove them'); } });
+    if (a.toCheck) {
+      var left = a.toCheck - a.checked - (a.heldNames || 0);
+      var title = left > 0 ? plural(left, 'file') + ' to check for names' : a.checked ? a.checked + ' checked and ready to commit' : plural(a.heldNames, 'file') + ' held back';
+      var sub = a.run + (left > 0 && a.checked ? ', ' + a.checked + ' of ' + a.toCheck + ' checked' : '') + (a.heldNames && (left > 0 || a.checked) ? ', ' + a.heldNames + ' held back because a name still shows' : (a.heldNames ? ': a name still shows' : ''));
+      out.push({ title: title, sub: sub, label: left > 0 ? 'Check names' : a.checked ? 'Commit them' : 'Fix the boxes', fn: function(){ checkNames(a); } });
+    }
+    if (a.review) out.push({ title: plural(a.review, 'answer') + ' Rowan was not sure about', sub: a.run, label: 'Review', fn: review });
+    if (a.toSend && a.next === 'send') out.push({ title: plural(a.toSend, 'grade') + ' to send to Canvas', sub: a.run, label: 'Send to Canvas', fn: function(){ send(a); } });
+    if (a.checks) out.push({ title: plural(a.checks, 'file') + ' flagged to look over', sub: a.run, label: 'See the work', fn: function(){ seeWork(a); } });
+    if (a.toGrade && a.next === 'rowan') out.push({ title: 'Waiting for Rowan: ' + a.toGrade + ' to grade', sub: a.run + '. Open your Rowan chat and say “grade.”', wait: true });
+  });
+  return out;
+}
+function renderNext(){
+  var box = $('next'); box.innerHTML = '';
+  var items = nextItems();
+  if (!items.length) {
+    var c = el('div', 'clear', 'Nothing needs you right now.');
+    c.appendChild(el('span', '', ST.assignments.length ? 'New work shows up here when it comes in.' : 'Start by getting an assignment’s projects from Canvas.'));
+    box.appendChild(c); return;
+  }
+  items.sort(function(a, b){ return (a.wait ? 1 : 0) - (b.wait ? 1 : 0); });
+  items.forEach(function(it){
+    var r = el('div', 'todo' + (it.wait ? ' later' : ''));
+    var w = el('div', 'what'); w.appendChild(el('b', '', it.title)); w.appendChild(el('span', '', it.sub)); r.appendChild(w);
+    if (it.label) { var b = el('button', '', it.label); b.type = 'button'; b.onclick = it.fn; r.appendChild(b); }
+    else r.appendChild(el('span', 'tag', 'Not you yet'));
+    box.appendChild(r);
+  });
+}
+function cardFor(a){
+  var c = el('div', 'card');
+  var top = el('div', 'top'); top.appendChild(el('span', 'name', a.run));
+  if (a.paper) top.appendChild(el('span', 'chip paper', 'Paper test'));
+  var chip = CHIP[a.next] || ['', '']; top.appendChild(el('span', 'chip' + (chip[1] ? ' ' + chip[1] : ''), chip[0]));
+  c.appendChild(top);
+  var st = stepState(a), tr = el('div', 'track');
+  STEP_NAMES.forEach(function(s){
+    var d = el('div', 'step' + (st[s[0]] ? ' ' + st[s[0]] : '')); d.appendChild(el('b', '', s[1])); d.appendChild(document.createTextNode(stepText(s[0], a) || ' ')); tr.appendChild(d);
+    if (s[0] === 'send' && (a.graded || a.toSend)) { d.className += ' click'; d.title = a.toSend ? 'Send to Canvas' : 'Send to Canvas again (only what Canvas is missing)'; d.setAttribute('role', 'button'); d.tabIndex = 0; d.onclick = function(){ send(a); }; d.onkeydown = function(e){ if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); send(a); } }; }
+  });
+  c.appendChild(tr);
+  var act = el('div', 'actions');
+  var main = null;
+  if (a.next === 'clean') main = ['Get files ready', function(){ clean(); }];
+  else if (a.next === 'check') main = ['Check names (' + (a.checked ? a.checked + ' of ' : '') + a.toCheck + (a.checked ? ' checked' : '') + ')', function(){ checkNames(a); }];
+  else if (a.next === 'match') main = ['Match names (' + a.toMatch + ' pages)', function(){ openView('match', 'Match names and remove them'); }];
+  else if (a.next === 'rowan') act.appendChild(el('span', 'wait', 'Waiting for Rowan. Open your Rowan chat and say “grade.”'));
+  else if (a.next === 'review') main = ['Review ' + plural(a.review, 'answer'), review];
+  else if (a.next === 'send') main = ['Send ' + plural(a.toSend, 'grade') + ' to Canvas', function(){ send(a); }];
+  else if (a.next === 'get') main = a.paper ? ['Upload the class scan', function(){ uploadScan(a.run); }] : ['Get projects from Canvas', function(){ pull(a.canvas); }];
+  if (a.next === 'finish') act.appendChild(el('span', 'facts', 'All sent. Finish it once no more late work is coming.'));
+  if (a.next === 'old') act.appendChild(el('span', 'facts', 'Nothing for this one is left in the folders and Rowan has no grades under this name. Finish clears its leftover codes.'));
+  if (main) { var m = el('button', 'go', main[0]); m.type = 'button'; m.onclick = main[1]; act.appendChild(m); }
+  var extra = [];
+  if (a.toCheck && a.next !== 'check') extra.push(['Check names (' + a.toCheck + ')', function(){ checkNames(a); }]);
+  if (a.coded || a.graded) extra.push(['See the work', function(){ seeWork(a); }]);
+  if (a.checks) extra.push(['Look over ' + a.checks + ' flagged', function(){ seeWork(a); }]);
+  if (a.paper) extra.push([(a.key || a.notes) ? 'Answer key and notes ✓' : 'Add answer key and notes', function(){ keyDialog(a); }]);
+  if (a.paper && a.next !== 'get') extra.push(['Upload more scans', function(){ uploadScan(a.run); }]);
+  if (a.tests) extra.push([a.curved ? 'Square root curve ✓' : 'Square root curve', function(){ curveDialog(a); }]);
+  if (a.canvas && !a.paper && a.next !== 'get') extra.push(['Get late work', function(){ pull(a.canvas); }]);
+  if (a.review && a.next !== 'review') extra.push(['Review (' + a.review + ')', review]);
+  if ((a.toSend || a.graded) && a.next !== 'send') extra.push([a.toSend ? 'Send to Canvas' : 'Send to Canvas again', function(){ send(a); }]);
+  extra.forEach(function(x){ var b2 = el('button', 'link', x[0]); b2.type = 'button'; b2.onclick = x[1]; act.appendChild(b2); });
+  if (a.graded || a.next === 'old') { act.appendChild(el('span', 'spacer')); var fb = el('button', 'link danger', a.next === 'old' ? 'Finish (clear it out)' : 'Finish (delete its files)'); fb.type = 'button'; fb.onclick = function(){ finish(a); }; act.appendChild(fb); }
+  c.appendChild(act);
+  if (a.heldFiles && a.heldFiles.length) c.appendChild(heldBox(a));
+  return c;
 }
 function render(){
   $('ver').textContent = ST && ST.version ? 'Version ' + ST.version : '';
   $('canvasChip').textContent = ST.canvas ? 'Canvas connected' : 'Canvas not connected';
-  $('canvasChip').className = 'chip ' + (ST.canvas ? 'on' : 'off');
+  $('canvasChip').className = 'pill ' + (ST.canvas ? 'on' : 'off');
   $('autoChip').textContent = 'Auto-run ' + (ST.autoRun ? 'on' : 'off');
-  $('autoChip').className = 'chip ' + (ST.autoRun ? 'on' : '');
-  var lo = $('loose'); lo.innerHTML = '';
-  if (ST.looseFiles) { var b = el('div', 'banner'); b.appendChild(el('span', '', 'There are files sitting loose in the Inbox.')); var x = el('button', 'small go', 'Clean them'); x.onclick = function(){ clean(); }; b.appendChild(x); lo.appendChild(b); }
+  $('autoChip').className = 'pill ' + (ST.autoRun ? 'on' : '');
+  $('stamp').textContent = STAMP;
+  renderNext();
   var list = $('list'); list.innerHTML = '';
-  if (!ST.assignments.length) { list.appendChild(el('div', 'empty', 'Nothing here yet. Start with "Get projects from Canvas" or "Paper test or quiz".')); return; }
-  ST.assignments.forEach(function(a){
-    var c = el('div', 'card');
-    var top = el('div', 'top'); top.appendChild(el('span', 'name', a.run)); top.appendChild(el('span', 'badge' + (a.paper ? ' paper' : ''), a.paper ? 'Paper test' : 'Assignment'));
-    c.appendChild(top);
-    var st = stepState(a), sp = el('div', 'stepper');
-    STEP_NAMES.forEach(function(s){ var d = el('div', st[s[0]] || ''); d.appendChild(el('b', '', s[1])); d.appendChild(document.createTextNode(stepText(s[0], a) || ' ')); sp.appendChild(d);
-      if (s[0] === 'send' && (a.graded || a.toSend)) { d.className += ' click'; d.title = 'Send to Canvas'; d.setAttribute('role', 'button'); d.tabIndex = 0; d.onclick = function(){ send(a); }; d.onkeydown = function(e){ if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); send(a); } }; } });
-    c.appendChild(sp);
-    var act = el('div', 'actions');
-    var main = null;
-    if (a.next === 'clean') main = ['Get them ready to check', function(){ clean(); }];
-    else if (a.next === 'check') main = ['Check names (' + (a.checked ? a.checked + ' of ' : '') + a.toCheck + (a.checked ? ' checked' : '') + ')', function(){ openView('check', 'Check names: ' + a.run, a.run); }];
-    else if (a.next === 'match') main = ['Match names (' + a.toMatch + ' pages)', function(){ openView('match', 'Match names and remove them'); }];
-    else if (a.next === 'rowan') act.appendChild(el('span', 'wait', 'Waiting for Rowan: open your Rowan chat and say “grade.”'));
-    else if (a.next === 'review') main = ['Review ' + a.review + ' answer' + (a.review === 1 ? '' : 's'), function(){ openView('review', 'Review what Rowan was not sure about'); }];
-    else if (a.next === 'send') main = ['Send ' + a.toSend + ' grade' + (a.toSend === 1 ? '' : 's') + ' to Canvas', function(){ send(a); }];
-    else if (a.next === 'get') main = a.paper ? ['Upload the class scan', function(){ uploadScan(a.run); }] : ['Pull from Canvas', function(){ pull(a.canvas); }];
-    if (main) { var m = el('button', 'go', main[0]); m.type = 'button'; m.onclick = main[1]; act.appendChild(m); }
-    var extra = [];
-    if (a.toCheck && a.next !== 'check') extra.push(['Check names (' + a.toCheck + ')', function(){ openView('check', 'Check names: ' + a.run, a.run); }]);   // version 28
-    if (a.coded || a.graded) extra.push(['See the work', function(){ openView('viewer', a.run, a.run); }]);
-    if (a.checks) extra.push(['Look over ' + a.checks + ' flagged', function(){ openView('viewer', a.run, a.run); }]);
-    if (a.paper) extra.push([(a.key || a.notes) ? 'Answer key and notes \u2713' : 'Add answer key and notes', function(){ keyDialog(a); }]);
-    if (a.paper && a.next !== 'get') extra.push(['Upload more scans (make-ups)', function(){ uploadScan(a.run); }]);
-    if (a.tests) extra.push([a.curved ? 'Square root curve \u2713' : 'Square root curve', function(){ curveDialog(a); }]);   // version 26
-    if (a.canvas && !a.paper && a.next !== 'get') extra.push(['Pull late work', function(){ pull(a.canvas); }]);
-    if (a.review && a.next !== 'review') extra.push(['Review (' + a.review + ')', function(){ openView('review', 'Review what Rowan was not sure about'); }]);
-    if ((a.toSend || a.graded) && a.next !== 'send') extra.push([a.toSend ? 'Send to Canvas' : 'Send to Canvas again', function(){ send(a); }]);
-    if (a.graded || a.next === 'old') extra.push([a.next === 'old' ? 'Finish (clear it out)' : 'Finish (delete its files)', function(){ finish(a); }, 'danger']);
-    if (a.next === 'old') act.appendChild(el('span', 'facts', 'Nothing for this one is left in the folders and Rowan has no grades under this name. It is probably an old run. Finish clears its leftover codes and files. '));
-    extra.forEach(function(x){ var b2 = el('button', 'small' + (x[2] ? ' ' + x[2] : ''), x[0]); b2.type = 'button'; b2.onclick = x[1]; act.appendChild(b2); });
-    if (a.next === 'finish') act.insertBefore(el('span', 'facts', 'All sent. Finish it once no more late work is coming. '), act.firstChild);
-    c.appendChild(act);
-    if (a.heldFiles && a.heldFiles.length) c.appendChild(heldBox(a));
-    list.appendChild(c);
-  });
+  var live = ST.assignments.filter(function(a){ return a.next !== 'old'; }), old = ST.assignments.filter(function(a){ return a.next === 'old'; });
+  if (!live.length) list.appendChild(el('div', 'empty', ST.assignments.length ? 'No assignments in progress.' : 'No assignments yet. Click “Get projects from Canvas” above to bring in the first one.'));
+  live.forEach(function(a){ list.appendChild(cardFor(a)); });
+  $('older').hidden = !old.length;
+  $('olderSum').textContent = plural(old.length, 'older run') + ' with nothing left to do';
+  var ol = $('oldList'); ol.innerHTML = '';
+  old.forEach(function(a){ ol.appendChild(cardFor(a)); });
 }
+function clock(){ var d = new Date(), h = d.getHours(), m = d.getMinutes(); return ((h % 12) || 12) + ':' + (m < 10 ? '0' : '') + m + (h < 12 ? ' am' : ' pm'); }
 function refresh(){
   $('refresh').textContent = 'Checking...'; $('refresh').disabled = true;
-  return call('webStatus').then(function(s){ ST = s; render(); }).catch(function(e){ if (!ST) { $('list').innerHTML = ''; $('list').appendChild(el('div', 'empty', 'Could not load: ' + errText(e))); } })
+  return call('webStatus').then(function(s){ ST = s; STAMP = 'Updated ' + clock(); render(); })
+    .catch(function(e){
+      if (!ST) { $('next').innerHTML = ''; $('next').appendChild(el('div', 'clear', 'Could not load.')); $('list').innerHTML = ''; $('list').appendChild(el('div', 'empty', errText(e))); }
+      else { STAMP = 'Could not refresh. Showing what was here before.'; $('stamp').textContent = STAMP; toast('Could not refresh: ' + errText(e), true); }
+    })
     .then(function(){ $('refresh').textContent = 'Refresh'; $('refresh').disabled = false; });
 }
 
-/* ---------- updates (version 17) ---------- */
+/* ---------- updates ---------- */
+function installUpdate(){
+  busy('Install the update', 'Installing. This takes about 10 seconds...');
+  call('webInstallUpdate').then(function(r){
+    var d = openDialog('Install the update');
+    if (r.ok) { d.appendChild(el('p', '', r.text)); buttons(d, [{ label: 'Reload now', cls: 'go', fn: function(){ try { window.top.location.reload(); } catch (e) { location.reload(); } } }]); }
+    else { var p = el('p', '', r.error); p.style.color = 'var(--red)'; d.appendChild(p); buttons(d, [{ label: 'OK', cls: 'go', fn: closeDialog }]); }
+  }).catch(fail('Install the update'));
+}
 function checkUpdate(){
   call('webUpdateInfo').then(function(u){
     var box = $('update'); box.innerHTML = '';
     if (!u || !u.ready) return;
     var b = el('div', 'banner');
     b.appendChild(el('span', '', 'Update ready from Rowan (version ' + u.latest + '). ' + (u.notes || '')));
-    var x = el('button', 'small go', 'Install'); x.type = 'button';
-    x.onclick = function(){
-      busy('Install the update', 'Installing. This takes about 10 seconds...');
-      call('webInstallUpdate').then(function(r){
-        var d = openDialog('Install the update');
-        if (r.ok) { d.appendChild(el('p', '', r.text)); buttons(d, [{ label: 'Reload now', cls: 'go', fn: function(){ try { window.top.location.reload(); } catch (e) { location.reload(); } } }]); }
-        else { var p = el('p', '', r.error); p.style.color = 'var(--red)'; d.appendChild(p); buttons(d, [{ label: 'OK', cls: 'go', fn: closeDialog }]); }
-      }).catch(fail('Install the update'));
-    };
+    var x = el('button', 'small go', 'Install'); x.type = 'button'; x.onclick = installUpdate;
     b.appendChild(x); box.appendChild(b);
   }).catch(function(){});
 }
@@ -6188,12 +6533,13 @@ $('tPaper').style.display = 'none';   // version 27: paper tests are off
 $('tClean').onclick = function(){ clean(); };
 $('refresh').onclick = refresh;
 $('settingsBtn').onclick = function(){ settings(); };
-$('canvasChip').onclick = function(){ settings(); };
-$('autoChip').onclick = function(){ settings(); };
-if (CACHED) { ST = CACHED; render(); }
+$('canvasChip').onclick = function(){ settings('', 'canvas'); };
+$('autoChip').onclick = function(){ settings('', 'auto'); };
+if (CACHED) { ST = CACHED; STAMP = 'Showing what was here last time. Checking now...'; render(); }
 refresh().then(checkUpdate);
 </script>
-</body></html>`;
+</body></html>
+`;
 
 /* Version 19: checking for updates, Install and Undo are in the starter (Code.gs). */
 
@@ -6482,7 +6828,33 @@ function loadPdfLib_() {
     globalThis.setTimeout = function (fn) { fn(); return 0; };
     globalThis.clearTimeout = function () {};
   }
-  const code = UrlFetchApp.fetch(PDFLIB_URL).getContentText();
+  // Version 30: the add-on is run only if it is byte for byte the file this tool was tested with, and it is
+  // remembered for 6 hours so most runs don't download it again.
+  const cache = CacheService.getScriptCache();
+  let code = null;
+  try {
+    const n = Number(cache.get('pdflib:n'));
+    if (n > 0) {
+      const keys = [];
+      for (let i = 0; i < n; i++) keys.push('pdflib:' + i);
+      const got = cache.getAll(keys);
+      if (keys.every(k => typeof got[k] === 'string')) code = keys.map(k => got[k]).join('');
+    }
+  } catch (e) { code = null; }
+  const hex = bytes => bytes.map(b => ((b & 255) < 16 ? '0' : '') + (b & 255).toString(16)).join('');
+  const matches = text => hex(Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, text, Utilities.Charset.UTF_8)) === PDFLIB_SHA256;
+  if (code && !matches(code)) code = null;
+  if (!code) {
+    code = UrlFetchApp.fetch(PDFLIB_URL).getContentText('UTF-8');
+    if (!matches(code)) throw new Error('The PDF add-on that downloaded is not the file this tool expects, so it was not used. Nothing was changed. Tell Rowan.');
+    try {
+      const put = {};
+      let n = 0;
+      for (let i = 0; i < code.length; i += 30000) put['pdflib:' + (n++)] = code.slice(i, i + 30000);
+      put['pdflib:n'] = String(n);
+      cache.putAll(put, 21600);
+    } catch (e) { /* fine without the cache */ }
+  }
   (0, eval)(code);
   if (typeof globalThis.PDFLib === 'undefined') throw new Error('the PDF add-on did not load');
   return globalThis.PDFLib;
@@ -6600,8 +6972,8 @@ async function redactPdf_(PDFLib, srcBytes, ctx, hooks) {
     const needsSwap = hasIdentifier_(pageDoc.text, ctx);
     if (!needsSwap) {
       hooks.done(pageDoc.id);
+      pdfBarePage_(PDFLib, src.getPage(i).node);   // version 30: taken off BEFORE the copy, so nothing they point at comes along
       const [p] = await out.copyPages(src, [i]);
-      p.node.delete(PDFLib.PDFName.of('Annots'));   // comments, sticky notes and links can carry names
       out.addPage(p);
       kept++;
       continue;
@@ -6625,6 +6997,7 @@ async function redactPdf_(PDFLib, srcBytes, ctx, hooks) {
   out.setKeywords([]);
   out.setCreator('Student Work Anonymizer');
   out.setProducer('Student Work Anonymizer');
+  pdfTidy_(PDFLib, out);
   return { bytes: await out.save(), total: total, kept: kept, swapped: swapped };
 }
 
@@ -7143,6 +7516,554 @@ function timing_(action, t0, run, note) {
       if (sh.getLastRow() > 3000) sh.deleteRows(2, 1000);   // keeps the newest 2,000 or so
     }
   } catch (e) { /* timing is never worth stopping a job for */ }
+}
+
+/* ===================== CLEAN PDF PAGES (version 30) ===================== */
+/*
+ * Until version 29 a page with no box was copied "as it is" and then its links and comments were unhooked.
+ * Unhooked is not gone: the copy had already pulled in everything the page pointed at (a comment's author
+ * name, a link's address, and, through a link to another page, that other page's words), and all of it was
+ * still stored in the saved file where no reader shows it. Version 30 fixes the order and adds a sweep:
+ *   1. pdfBarePage_: BEFORE a page is copied, everything is taken off it except what draws it.
+ *   2. pdfStripMeta_: hidden notes programs leave on pictures and pages are removed.
+ *   3. pdfImageJobs_ / pdfStripJpeg_: a photo's hidden info (where and when it was taken, the camera owner's
+ *      name) is cut out of the photo. The picture itself is not touched.
+ *   4. pdfUnusedXObjects_: a picture the file carries along but this page never draws is dropped (browser only,
+ *      where the page can be drawn again to prove it still looks the same).
+ *   5. pdfPrune_: anything left in the file that no page uses is deleted.
+ *   6. pdfHiddenText_: what is left besides the pages' own words, for one last search for class-list names.
+ * The same functions run in two places: here (Cover a name, Re-clean) and in the Check names page, which gets
+ * their text from pdfSharedJs_(), so there is one copy of the logic. They only use pdf-lib (L).
+ */
+
+/** What a page needs to be drawn. Everything else on a page (links, comments, form fields, thumbnails, notes) is dropped. */
+const PDF_PAGE_KEEP = ['Type', 'Parent', 'Resources', 'Contents', 'MediaBox', 'CropBox', 'BleedBox', 'TrimBox', 'ArtBox', 'Rotate', 'UserUnit', 'Group'];
+
+/** Call on the SOURCE page before copying it, so nothing it pointed at comes along. Returns how many things were dropped. */
+function pdfBarePage_(L, pageNode) {
+  let n = 0;
+  pageNode.keys().forEach(function (k) {
+    if (PDF_PAGE_KEEP.indexOf(k.decodeText()) < 0) { pageNode.delete(k); n++; }
+  });
+  return n;
+}
+
+/** Removes hidden notes (XMP, program-private data, attached files) from everything in the new file. */
+function pdfStripMeta_(L, out) {
+  const drop = ['Metadata', 'PieceInfo', 'LastModified', 'AF', 'OPI'].map(function (k) { return L.PDFName.of(k); });
+  let n = 0;
+  const walk = function (o, depth) {
+    if (!o || depth > 40) return;
+    if (o instanceof L.PDFStream) o = o.dict;
+    if (o instanceof L.PDFDict) {
+      drop.forEach(function (k) { if (o.has(k)) { o.delete(k); n++; } });
+      o.values().forEach(function (v) { if (!(v instanceof L.PDFRef)) walk(v, depth + 1); });
+    } else if (o instanceof L.PDFArray) {
+      o.asArray().forEach(function (v) { if (!(v instanceof L.PDFRef)) walk(v, depth + 1); });
+    }
+  };
+  out.context.enumerateIndirectObjects().forEach(function (pair) { walk(pair[1], 0); });
+  return n;
+}
+
+/**
+ * A JPEG photo without its hidden info: EXIF (place, time, camera, owner), XMP, IPTC captions and comments.
+ * Kept: the picture data, its size tables, its color profile and Adobe's color marker (needed to show it right).
+ * Returns the new bytes, or null when there is nothing to remove or the file isn't laid out the usual way
+ * (then it is left exactly as it was).
+ */
+function pdfStripJpeg_(u8) {
+  if (!u8 || u8.length < 4 || u8[0] !== 0xFF || u8[1] !== 0xD8) return null;
+  const parts = [u8.subarray(0, 2)];
+  let i = 2, dropped = 0, scan = false;
+  while (i + 4 <= u8.length) {
+    if (u8[i] !== 0xFF) return null;
+    const m = u8[i + 1];
+    if (m === 0xFF) { i++; continue; }                 // padding
+    if (m === 0xDA) { scan = true; break; }            // the picture starts here: the rest is copied as it is
+    if (m === 0x00 || m === 0x01 || (m >= 0xD0 && m <= 0xD9)) return null;   // not expected before the picture
+    const len = (u8[i + 2] << 8) | u8[i + 3];
+    if (len < 2 || i + 2 + len > u8.length) return null;
+    const seg = u8.subarray(i, i + 2 + len);
+    let drop = false;
+    if (m === 0xFE) drop = true;                                         // a comment
+    else if (m >= 0xE1 && m <= 0xEF && m !== 0xEE) {                     // extra info, except Adobe's color marker
+      drop = true;
+      if (m === 0xE2 && len >= 14) {                                     // a color profile is kept
+        let tag = '';
+        for (let k = 4; k < 15; k++) tag += String.fromCharCode(seg[k]);
+        if (tag === 'ICC_PROFILE') drop = false;
+      }
+    }
+    if (drop) dropped += seg.length; else parts.push(seg);
+    i += 2 + len;
+  }
+  if (!scan || !dropped) return null;
+  parts.push(u8.subarray(i));
+  let total = 0;
+  parts.forEach(function (p) { total += p.length; });
+  const outBytes = new Uint8Array(total);
+  let at = 0;
+  parts.forEach(function (p) { outBytes.set(p, at); at += p.length; });
+  return outBytes;
+}
+
+/** Every JPEG photo in the new file that has hidden info: [{ ref, stream, clean }]. Nothing is changed yet. */
+function pdfImageJobs_(L, out) {
+  const jobs = [];
+  const IMAGE = L.PDFName.of('Image'), DCT = L.PDFName.of('DCTDecode');
+  out.context.enumerateIndirectObjects().forEach(function (pair) {
+    const obj = pair[1];
+    if (!(obj instanceof L.PDFRawStream)) return;
+    if (obj.dict.get(L.PDFName.of('Subtype')) !== IMAGE) return;
+    let filter = obj.dict.get(L.PDFName.of('Filter'));
+    if (filter instanceof L.PDFRef) filter = out.context.lookup(filter);
+    if (filter instanceof L.PDFArray) filter = filter.size() === 1 ? filter.get(0) : null;
+    if (filter !== DCT) return;
+    let clean = null;
+    try { clean = pdfStripJpeg_(obj.contents); } catch (e) { clean = null; }
+    if (clean) jobs.push({ ref: pair[0], stream: obj, clean: clean });
+  });
+  return jobs;
+}
+
+/** Puts one cleaned photo in place of the original. */
+function pdfApplyImage_(L, out, job) {
+  out.context.assign(job.ref, L.PDFRawStream.of(job.stream.dict, job.clean));
+}
+
+/** Deletes everything in the new file that no page (or the file info) uses. Returns how many things were deleted. */
+function pdfPrune_(L, out) {
+  const ctx = out.context, seen = {}, stack = [];
+  ['Root', 'Info'].forEach(function (k) { if (ctx.trailerInfo[k]) stack.push(ctx.trailerInfo[k]); });
+  while (stack.length) {
+    const o = stack.pop();
+    if (o instanceof L.PDFRef) {
+      if (seen[o.tag]) continue;
+      seen[o.tag] = true;
+      const t = ctx.lookup(o);
+      if (t) stack.push(t);
+    } else if (o instanceof L.PDFStream) {
+      stack.push(o.dict);
+    } else if (o instanceof L.PDFDict) {
+      o.values().forEach(function (v) { stack.push(v); });
+    } else if (o instanceof L.PDFArray) {
+      o.asArray().forEach(function (v) { stack.push(v); });
+    }
+  }
+  let n = 0;
+  ctx.enumerateIndirectObjects().forEach(function (pair) {
+    if (!seen[pair[0].tag]) { ctx.delete(pair[0]); n++; }
+  });
+  return n;
+}
+
+/** A PDF name the way it is written inside a page's drawing instructions ("Im1"). */
+function pdfNameText_(name) {
+  return String(name.asString()).slice(1).replace(/#([0-9A-Fa-f]{2})/g, function (m, h) { return String.fromCharCode(parseInt(h, 16)); });
+}
+
+/**
+ * Pictures a page carries but never draws (some programs give every page the whole file's pictures, so the
+ * photo on a title slide you boxed would ride along with page 2). pageNodes = the copied pages in the new file.
+ * Reads each page's drawing instructions for the pictures it uses, and takes the others off its list.
+ * When the instructions can't be read, that page's lists are left alone.
+ * Returns { removed, pages: [index into pageNodes of each page whose list changed] } so the caller can draw
+ * those pages again and check they still look the same.
+ */
+function pdfUnusedXObjects_(L, out, pageNodes) {
+  const ctx = out.context;
+  const N = function (s) { return L.PDFName.of(s); };
+  const used = new Map(), unsafe = new Set(), owners = new Map();
+  const look = function (o) { return o instanceof L.PDFRef ? ctx.lookup(o) : o; };
+  const text = function (stream) {
+    let bytes;
+    if (stream instanceof L.PDFRawStream) bytes = L.decodePDFRawStream(stream).decode();
+    else if (stream && typeof stream.getContents === 'function') bytes = stream.getContents();
+    else throw new Error('unknown stream');
+    let s = '';
+    for (let i = 0; i < bytes.length; i += 8192) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 8192));
+    return s;
+  };
+  const DO = /\/([^\s()<>\[\]{}\/%]*)\s+Do(?![^\s()<>\[\]{}\/%])/g;
+  const scan = function (content, resources, pageAt, seenForms, depth) {
+    const xo = resources ? look(resources.get(N('XObject'))) : null;
+    if (xo instanceof L.PDFDict) {
+      if (!used.has(xo)) used.set(xo, new Set());
+      if (!owners.has(xo)) owners.set(xo, new Set());
+      owners.get(xo).add(pageAt);
+    }
+    let m;
+    DO.lastIndex = 0;
+    const names = [];
+    while ((m = DO.exec(content))) names.push(m[1].replace(/#([0-9A-Fa-f]{2})/g, function (q, h) { return String.fromCharCode(parseInt(h, 16)); }));
+    names.forEach(function (name) {
+      if (!(xo instanceof L.PDFDict)) return;
+      used.get(xo).add(name);
+      let target = null, ref = null;
+      xo.entries().forEach(function (e) { if (pdfNameText_(e[0]) === name) { ref = e[1]; target = look(e[1]); } });
+      if (!(target instanceof L.PDFStream) || target.dict.get(N('Subtype')) !== N('Form')) return;
+      const key = ref instanceof L.PDFRef ? ref.tag : null;
+      if (key) { if (seenForms[key]) return; seenForms[key] = true; }
+      if (depth > 12) throw new Error('too deep');
+      const own = look(target.dict.get(N('Resources')));
+      scan(text(target), own instanceof L.PDFDict ? own : resources, pageAt, seenForms, depth + 1);
+    });
+  };
+  pageNodes.forEach(function (node, at) {
+    const before = [];
+    used.forEach(function (v, k) { before.push(k); });
+    try {
+      const res = look(node.get(N('Resources')));
+      if (!(res instanceof L.PDFDict)) return;
+      let contents = look(node.get(N('Contents')));
+      const streams = contents instanceof L.PDFArray ? contents.asArray().map(look) : (contents ? [contents] : []);
+      let all = '';
+      streams.forEach(function (s) { all += text(s) + '\n'; });
+      scan(all, res, at, {}, 0);
+    } catch (e) {
+      // can't read this page's instructions: leave every list it touched (and its own) exactly as it is
+      const res = look(node.get(N('Resources')));
+      const xo = res instanceof L.PDFDict ? look(res.get(N('XObject'))) : null;
+      if (xo) unsafe.add(xo);
+      used.forEach(function (v, k) { if (before.indexOf(k) < 0) unsafe.add(k); });
+      owners.forEach(function (set, k) { if (set.has(at)) unsafe.add(k); });
+    }
+  });
+  let removed = 0;
+  const pages = {};
+  used.forEach(function (names, xo) {
+    if (unsafe.has(xo)) return;
+    xo.keys().forEach(function (k) {
+      if (names.has(pdfNameText_(k))) return;
+      xo.delete(k);
+      removed++;
+      (owners.get(xo) || new Set()).forEach(function (at) { pages[at] = true; });
+    });
+  });
+  return { removed: removed, pages: Object.keys(pages).map(Number) };
+}
+
+/** Every piece of text stored in the new file outside the pages' own drawing instructions (labels, notes, file info). */
+function pdfHiddenText_(L, out) {
+  const found = [];
+  const walk = function (o, depth) {
+    if (!o || depth > 40) return;
+    if (o instanceof L.PDFString || o instanceof L.PDFHexString) {
+      let t = '';
+      try { t = o.decodeText(); } catch (e) { try { t = o.asString(); } catch (e2) { t = ''; } }
+      if (t) found.push(t);
+    } else if (o instanceof L.PDFStream) {
+      walk(o.dict, depth + 1);
+    } else if (o instanceof L.PDFDict) {
+      o.values().forEach(function (v) { if (!(v instanceof L.PDFRef)) walk(v, depth + 1); });
+    } else if (o instanceof L.PDFArray) {
+      o.asArray().forEach(function (v) { if (!(v instanceof L.PDFRef)) walk(v, depth + 1); });
+    }
+  };
+  out.context.enumerateIndirectObjects().forEach(function (pair) { walk(pair[1], 0); });
+  return found;
+}
+
+/** The hidden file info every file the tool saves gets: no title, author or subject. */
+function pdfBlankInfo_(out) {
+  out.setTitle(''); out.setAuthor(''); out.setSubject(''); out.setKeywords([]);
+  out.setCreator('Student Work Anonymizer'); out.setProducer('Student Work Anonymizer');
+  return out;
+}
+
+/**
+ * The sweep, for code that runs here in Google (it can't draw a page to compare, so it skips step 4):
+ * hidden notes, photo info, then anything no page uses. Returns counts for the Log.
+ */
+function pdfTidy_(L, out) {
+  const meta = pdfStripMeta_(L, out);
+  const jobs = pdfImageJobs_(L, out);
+  jobs.forEach(function (j) { pdfApplyImage_(L, out, j); });
+  const pruned = pdfPrune_(L, out);
+  return { meta: meta, photos: jobs.length, pruned: pruned };
+}
+
+/** The text of the functions above, for the Check names page (so the browser and the server run the same code). */
+function pdfSharedJs_() {
+  return 'var PDF_PAGE_KEEP = ' + JSON.stringify(PDF_PAGE_KEEP) + ';\n' +
+    [pdfBarePage_, pdfStripMeta_, pdfStripJpeg_, pdfImageJobs_, pdfApplyImage_, pdfPrune_, pdfNameText_, pdfUnusedXObjects_, pdfHiddenText_, pdfBlankInfo_]
+      .map(function (f) { return f.toString(); }).join('\n');
+}
+
+/* ===================== SAFER LOADING AND CANVAS PATIENCE (version 30) ===================== */
+
+/** A value written into a page's script. Like JSON.stringify, but a "<" can never close the script early. */
+function jsLit_(v) {
+  return JSON.stringify(v).replace(/</g, '\\u003c')
+    .split(String.fromCharCode(8232)).join('\\u2028').split(String.fromCharCode(8233)).join('\\u2029');
+}
+
+/*
+ * The two outside add-ons (pdf.js draws pages, pdf-lib writes PDFs) come from cdnjs, pinned to one version.
+ * Version 30 also pins their exact contents: the browser refuses a file that isn't byte for byte the one this
+ * tool was tested with (the integrity= fingerprints below; checked against the npm packages and cdnjs's own
+ * copy on 2026-11-12). These pages hold your Drive key and show student work, so a changed file must not run.
+ */
+const PDFJS_SRI = 'sha512-q+4liFwdPC/bNdhUpZx6aXDx/h77yEQtn4I1slHydcbZK34nLaR3cAeYSJshoxIOq3mjEf7xJE8YWIUHMn+oCQ==';
+const PDFJS_WORKER_SHA256 = 'feabdf309770ed24bba31a5467836cdc8cf639c705af27d52b585b041bb8527b';
+const PDFLIB_SRI = 'sha512-z8IYLHO8bTgFqj+yrPyIJnzBDf7DDhWwiEsk4sY+Oe6J2M+WQequeGS7qioI5vT6rXgVRb4K1UVQC5ER7MKzKQ==';
+const PDFLIB_SHA256 = '0f9a5cad07941f0826586c94e089d89b918c46e5c17cf2d5a3c6f666e3bc694f';
+const CLEAN_LABEL = 'Cleaned by Student Work Anonymizer, version 30 or later';
+const CLEAN_LABEL_RE = /^Cleaned by Student Work Anonymizer/;
+
+/*
+ * Runs in every page that draws PDFs. openPdf(bytes) is the one way a PDF is opened:
+ *  - isEvalSupported: false. pdf.js 3.11 can be tricked by a specially made PDF into running code in the page
+ *    (CVE-2024-4367, fixed in pdf.js 4.2.67). Student files are exactly that kind of outside input, and this
+ *    switch is the fix its makers give for older versions.
+ *  - the second half of pdf.js (its "worker") is downloaded, fingerprinted and only then used. If it can't be
+ *    downloaded this way it is loaded the old way; if it downloads but is NOT the expected file, nothing opens.
+ */
+const PDF_OPEN_JS = [
+  'var PDF_READY = (function(){',
+  '  if (!window.pdfjsLib) return Promise.reject(new Error("The PDF reader did not load (or was not the file this tool expects). Check your connection and reload the page. If it keeps happening, tell Rowan."));',
+  '  var plain = function(){ pdfjsLib.GlobalWorkerOptions.workerSrc = PDFJS_WORKER; };',
+  '  if (!(window.crypto && crypto.subtle && window.fetch)) { plain(); return Promise.resolve(); }',
+  '  return fetch(PDFJS_WORKER).then(function(r){ if (!r.ok) throw new Error("net"); return r.arrayBuffer(); }).then(function(buf){',
+  '    return crypto.subtle.digest("SHA-256", buf).then(function(d){',
+  '      var hex = Array.prototype.map.call(new Uint8Array(d), function(b){ return (b < 16 ? "0" : "") + b.toString(16); }).join("");',
+  '      if (hex !== PDFJS_WORKER_SHA256) { var e = new Error("The PDF reader that downloaded is not the file this tool expects, so it was not used. Tell Rowan."); e.blocked = true; throw e; }',
+  '      pdfjsLib.GlobalWorkerOptions.workerSrc = URL.createObjectURL(new Blob([buf], { type: "text/javascript" }));',
+  '    });',
+  '  }).catch(function(e){ if (e && e.blocked) throw e; plain(); });',
+  '})();',
+  'PDF_READY.catch(function(){});',
+  'function openPdf(data){ return PDF_READY.then(function(){ return pdfjsLib.getDocument({ data: data, isEvalSupported: false }).promise; }); }'
+].join('\n');
+
+/** The <head> part every PDF page shares. withPdfLib: also load pdf-lib and the shared cleaning functions. run: sets RUN. */
+function pdfHead_(withPdfLib, run) {
+  const tag = function (url, sri) { return '<script src="' + url + '" integrity="' + sri + '" crossorigin="anonymous"></scr' + 'ipt>'; };
+  return tag(PDFJS_URL, PDFJS_SRI) + (withPdfLib ? tag(PDFLIB_URL, PDFLIB_SRI) : '') +
+    '<script>var PDFJS_WORKER=' + jsLit_(PDFJS_WORKER_URL) + ';var PDFJS_WORKER_SHA256=' + jsLit_(PDFJS_WORKER_SHA256) + ';var CLEAN_LABEL=' + jsLit_(CLEAN_LABEL) + ';' +
+    (run === undefined ? '' : 'var RUN=' + jsLit_(String(run)) + ';') + '\n' + PDF_OPEN_JS + '\n' + (withPdfLib ? pdfSharedJs_() + '\n' : '') + '</scr' + 'ipt>';
+}
+
+/** True when Canvas answered "slow down" (429, or the older 403 "Rate Limit Exceeded"). */
+function throttled_(resp) {
+  const c = resp.getResponseCode();
+  if (c === 429) return true;
+  if (c !== 403) return false;
+  try { return /rate limit exceeded/i.test(String(resp.getContentText()).slice(0, 400)); } catch (e) { return false; }
+}
+
+/**
+ * A fetch that waits and tries again (1.5, 4, then 9 seconds) when Canvas says "slow down", and, for requests
+ * that only read (retryServerErrors), when Canvas has a passing server error. A request that changes something
+ * is only repeated on "slow down", which means Canvas did not act on it, so nothing can be sent twice.
+ */
+function patientFetch_(url, opts, retryServerErrors, waitFirst) {
+  const waits = [1500, 4000, 9000];
+  let resp = null;
+  for (let k = 0; k <= waits.length; k++) {
+    if (k > 0) Utilities.sleep(waits[k - 1]);
+    else if (waitFirst) Utilities.sleep(waits[0]);
+    resp = UrlFetchApp.fetch(url, opts);
+    const c = resp.getResponseCode();
+    if (!(throttled_(resp) || (retryServerErrors && c >= 500 && c <= 504))) return resp;
+  }
+  return resp;
+}
+
+/* ===================== PRIVACY CHECK AND RE-CLEAN (version 30) ===================== */
+
+/** Who besides the owner can open a file or folder: { others: [email], open: '' or how the link is shared }. */
+function shareInfo_(item) {
+  let owner = '';
+  try { const o = item.getOwner(); owner = o ? String(o.getEmail() || '').toLowerCase() : ''; } catch (e) { owner = ''; }
+  const others = {};
+  const addAll = function (get) {
+    try {
+      get().forEach(function (u) {
+        const e = String(u.getEmail() || '').toLowerCase();
+        if (!e) others['someone whose address Google hides'] = true;
+        else if (e !== owner) others[e] = true;
+      });
+    } catch (e) { /* not allowed to list: leave it out */ }
+  };
+  addAll(function () { return item.getEditors(); });
+  addAll(function () { return item.getViewers(); });
+  let access = '';
+  try { access = String(item.getSharingAccess()); } catch (e) { access = ''; }
+  return { others: Object.keys(others), open: access && access !== 'PRIVATE' ? access : '' };
+}
+
+function shareWords_(open) {
+  if (/DOMAIN/.test(open)) return 'anyone in the district' + (/LINK/.test(open) ? ' with the link' : '');
+  if (/ANYONE/.test(open)) return 'anyone' + (/LINK/.test(open) ? ' with the link' : ' on the internet');
+  return 'more people than it should';
+}
+
+/** Every coded PDF in "2 Ready for Claude": [{ id, name, run, state }], state = 'clean' | 'old' | 'failed'. */
+function readyCoded_() {
+  const ready = folders_().ready.getId();
+  const l1 = driveKids_([ready]).filter(function (x) { return x.folder; });
+  const runOf = {};
+  l1.forEach(function (x) { runOf[x.id] = x.name; });
+  const l2 = l1.length ? driveKids_(l1.map(function (x) { return x.id; })) : [];
+  const subs = l2.filter(function (x) { return x.folder; });
+  subs.forEach(function (x) { runOf[x.id] = runOf[x.parents[0]] || ''; });
+  const l3 = subs.length ? driveKids_(subs.map(function (x) { return x.id; })) : [];
+  return l2.concat(l3).filter(function (x) { return !x.folder && /^S-\d{4}(-\d+)?\.pdf$/i.test(x.name); }).map(function (x) {
+    const d = String(x.desc || '');
+    return { id: x.id, name: x.name, run: runOf[x.parents[0]] || '', state: CLEAN_LABEL_RE.test(d) ? 'clean' : /^Not re-cleaned/.test(d) ? 'failed' : 'old' };
+  });
+}
+
+/** Settings > Privacy check. Runs in your school account; the addresses it lists show only to you. Through rpc. */
+function webHealth() {
+  const t0 = Date.now();
+  const checks = [];
+  const add = function (state, title, text, fix, url) { checks.push({ state: state, title: title, text: text, fix: fix || '', url: url || '' }); };
+  let f = null;
+  try { f = folders_(); } catch (e) { add('bad', 'Folders', e.message); }
+
+  if (f) {
+    const priv = function (title, item, url) {
+      try {
+        const s = shareInfo_(item);
+        if (s.open) add('bad', title, 'Shared with ' + shareWords_(s.open) + '. It holds student names, so only you should be able to open it. Open it, click Share, and set General access to Restricted.', '', url);
+        else if (s.others.length) add('bad', title, 'Shared with: ' + s.others.join(', ') + '.\nIt holds student names, so only you should have it. Open it, click Share, and remove them.', '', url);
+        else add('good', title, 'Only you can open it.');
+      } catch (e) { add('warn', title, 'Could not check who it is shared with (' + e.message + ').', '', url); }
+    };
+    try { const sheet = DriveApp.getFileById(mySheetId_()); priv('The Anonymizer Sheet (class list and key)', sheet, sheet.getUrl()); } catch (e) { add('warn', 'The Anonymizer Sheet', 'Could not check it (' + e.message + ').'); }
+    priv('1 Inbox', f.inbox, f.inbox.getUrl());
+    priv('3 Processed originals (has names)', f.done, f.done.getUrl());
+    try {
+      const s = shareInfo_(f.ready);
+      if (s.open) add('bad', '2 Ready for Claude (codes only)', 'Shared with ' + shareWords_(s.open) + '. Only you and the one account Rowan reads coded files with should open it. Open it, click Share, and set General access to Restricted.', '', f.ready.getUrl());
+      else if (s.others.length) add(s.others.length > 1 ? 'warn' : 'note', '2 Ready for Claude (codes only)', 'Shared with: ' + s.others.join(', ') + '.\nThat should only be the account Rowan reads coded files with.' + (s.others.length > 1 ? ' More than one address is listed: remove any you don\'t know.' : ''), '', f.ready.getUrl());
+      else add('good', '2 Ready for Claude (codes only)', 'Only you can open it.');
+    } catch (e) { add('warn', '2 Ready for Claude (codes only)', 'Could not check who it is shared with (' + e.message + ').'); }
+
+    // temporary copies (they have names) left behind by a run Google stopped
+    try {
+      let n = 0;
+      const it = f.temp.getFiles();
+      while (it.hasNext()) { it.next(); n++; }
+      if (n) add('warn', 'Temporary copies', n + ' temporary cop' + (n === 1 ? 'y is' : 'ies are') + ' left from a run Google stopped part way. They have names in them and nothing needs them.', 'clearTemp');
+      else add('good', 'Temporary copies', 'None left behind.');
+    } catch (e) { /* the temp folder is checked by Folders above */ }
+
+    // coded files saved the old way
+    try {
+      const coded = readyCoded_();
+      const old = coded.filter(function (x) { return x.state === 'old'; }).length;
+      const failed = coded.filter(function (x) { return x.state === 'failed'; }).length;
+      if (old) add('warn', 'Coded files saved before version 30', old + ' of ' + coded.length + ' coded file' + (coded.length === 1 ? '' : 's') + ' in "2 Ready for Claude" were saved the old way. A page you didn\'t box could still carry things no reader shows: a comment\'s author, a link, a photo\'s place and time, or the words of a page it linked to. Re-clean rewrites them the new way. They look exactly the same afterwards.', 'reclean');
+      else if (coded.length) add('good', 'Coded files', (failed ? (coded.length - failed) + ' of ' + coded.length : 'All ' + coded.length) + ' coded file' + (coded.length === 1 ? ' is' : 's are') + ' cleaned the version 30 way.' + (failed ? ' ' + failed + ' could not be re-cleaned and ' + (failed === 1 ? 'was' : 'were') + ' left as ' + (failed === 1 ? 'it is' : 'they are') + ' (the Log tab says why); Finish deletes them with the assignment.' : ''));
+      else add('good', 'Coded files', 'None in "2 Ready for Claude" right now.');
+    } catch (e) { add('warn', 'Coded files', 'Could not look through "2 Ready for Claude" (' + e.message + ').'); }
+  }
+
+  // Canvas
+  let connected = false;
+  try { canvasSettings_(); connected = true; } catch (e) { connected = false; }
+  if (!connected) add('note', 'Canvas', 'Not connected. Pull and Send need it; everything else works without it.', 'canvas');
+  else {
+    try { canvasFetch_('/api/v1/users/self'); add('good', 'Canvas', 'Connected, and your token works.'); }
+    catch (e) { add('bad', 'Canvas', e.message, 'canvas'); }
+  }
+
+  // the pieces the tool needs
+  if (typeof Drive === 'undefined' || !Drive.Files) add('bad', 'Drive service', 'The Drive API service is not turned on in Apps Script (Services > Drive API > Add).');
+  try { loadPdfLib_(); add('good', 'PDF add-on', 'Downloaded and matches the file this tool was tested with.'); }
+  catch (e) { add('bad', 'PDF add-on', e.message); }
+  let auto = false;
+  try { auto = autoRunIsOn_(); } catch (e) { auto = false; }
+  add(auto ? 'good' : 'note', 'Auto-run', auto ? 'On. New work in the Inbox is made ready every 10 minutes.' : 'Off. Click "Get files ready" when new work comes in.');
+  timing_('Privacy check', t0, '', checks.filter(function (c) { return c.state === 'bad'; }).length + ' to fix');
+  return { ok: true, version: APP_VERSION, checks: checks };
+}
+
+/** Privacy check buttons. Through rpc. */
+function webHealthFix(what) {
+  if (what === 'clearTemp') {
+    emptyFolder_(folders_().temp);
+    return { ok: true, text: 'Temporary copies deleted for good.' };
+  }
+  return { ok: false, error: 'Unknown fix.' };
+}
+
+/** One coded file rewritten the version 30 way. Returns what was removed. Throws a plain reason if it can't be. */
+async function recleanOne_(PDFLib, x) {
+  const file = viewerCheck_(x.id);
+  if (!/\.pdf$/i.test(file.getName())) throw new Error('not a PDF');
+  if (file.getSize() > 30 * 1024 * 1024) throw new Error('too big to rewrite here');
+  const src = await PDFLib.PDFDocument.load(new Uint8Array(file.getBlob().getBytes()), { ignoreEncryption: true, updateMetadata: false });
+  if (src.isEncrypted) throw new Error('the file is locked');
+  const total = src.getPageCount();
+  const idx = [];
+  for (let i = 0; i < total; i++) {
+    const node = src.getPage(i).node;
+    // a page with typed-in comments or form answers would lose them here, so the whole file is left alone
+    const annots = node.Annots();
+    if (annots) {
+      for (let k = 0; k < annots.size(); k++) {
+        const a = annots.lookup(k);
+        const sub = a instanceof PDFLib.PDFDict ? a.get(PDFLib.PDFName.of('Subtype')) : null;
+        if (sub !== PDFLib.PDFName.of('Link') && sub !== PDFLib.PDFName.of('Popup')) throw new Error('page ' + (i + 1) + ' has typed-in comments or form answers that a rewrite would drop');
+      }
+    }
+    idx.push(i);
+  }
+  idx.forEach(function (i) { pdfBarePage_(PDFLib, src.getPage(i).node); });
+  const out = await PDFLib.PDFDocument.create();
+  (await out.copyPages(src, idx)).forEach(function (p) { out.addPage(p); });
+  pdfBlankInfo_(out);
+  const tidy = pdfTidy_(PDFLib, out);
+  const bytes = await out.save();
+  const back = await PDFLib.PDFDocument.load(bytes, { updateMetadata: false });
+  if (back.getPageCount() !== total) throw new Error('the rewrite did not keep every page');
+  const parent = file.getParents().next();
+  const nf = parent.createFile(u8ToBlob_(bytes, file.getName()));
+  try { nf.setDescription(CLEAN_LABEL); } catch (e) { /* the file is still clean; it will just be offered again */ }
+  deleteForever_(file.getId());
+  return tidy;
+}
+
+/**
+ * Privacy check > Re-clean: rewrites coded files saved before version 30, a few at a time (Google's time limit).
+ * Returns { ok, done, skipped, left }; the page calls again while left > 0. Through rpc.
+ */
+async function webReclean() {
+  const t0 = Date.now();
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(1000)) return { ok: false, error: 'Re-clean is already running. Wait a minute and try again.' };
+  try {
+    const todo = readyCoded_().filter(function (x) { return x.state === 'old'; });
+    if (!todo.length) return { ok: true, done: 0, skipped: 0, left: 0 };
+    const PDFLib = loadPdfLib_();
+    let done = 0, skipped = 0, at = 0;
+    const logs = [];
+    for (; at < todo.length; at++) {
+      if (Date.now() - t0 > 3.5 * 60 * 1000) break;
+      const x = todo[at];
+      const code = (x.name.match(/^(S-\d{4})/i) || ['', '-'])[1].toUpperCase();
+      try {
+        const t = await recleanOne_(PDFLib, x);
+        done++;
+        logs.push([new Date(), x.run, code, 'Re-cleaned ' + x.name, 'Rewritten the version 30 way. Removed: ' + t.pruned + ' leftover item(s), hidden info from ' + t.photos + ' photo(s), ' + t.meta + ' hidden note(s).']);
+      } catch (e) {
+        skipped++;
+        const why = (e && e.message) ? e.message : String(e);
+        try { DriveApp.getFileById(x.id).setDescription('Not re-cleaned: ' + why); } catch (e2) { /* ignore */ }
+        logs.push([new Date(), x.run, code, 'Not re-cleaned ' + x.name, 'Left as it is: ' + why + '.']);
+      }
+    }
+    logMany_(logs);
+    timing_('Re-clean', t0, '', done + ' done, ' + skipped + ' skipped');
+    return { ok: true, done: done, skipped: skipped, left: todo.length - at };
+  } finally {
+    lock.releaseLock();
+  }
 }
 
 /* END OF ANONYMIZER CODE */
