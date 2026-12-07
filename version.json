@@ -1,7 +1,7 @@
 {
-  "version": 30,
-  "date": "2026-11-12",
-  "notes": "A full review. Names are really gone now: links, comments, photo info and leftovers from boxed pages are removed from the clean files, not just hidden. New: an Up next list, Settings in sections, and a Privacy check that shows who can open each folder and re-cleans older coded files.",
+  "version": 31,
+  "date": "2026-12-07",
+  "notes": "Fixes \"Folders not found\" on every button. If the _temp scratch folder goes missing, the tool now makes a new one by itself. If another folder is missing, the message says which one and why.",
   "scopes": [
     "https://www.googleapis.com/auth/spreadsheets",
     "https://www.googleapis.com/auth/drive",

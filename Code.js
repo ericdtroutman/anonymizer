@@ -61,6 +61,12 @@
  *  is (the tool fills in the names it could read). The name area is painted
  *  white and the page saved as a flat picture, so the name is really gone.
  *  A test where a name still shows up is held back, NOT sent to Claude.
+ * Version 31 (2026-12-07): a missing folder no longer stops everything.
+ *  - The _temp folder (scratch space inside "3 Processed originals") had gone missing, and every button
+ *    said "Folders not found. Run Anonymizer > Set up first." Now, if _temp is missing or in the Trash, the
+ *    tool makes a new one by itself and carries on. Nothing was ever kept in it.
+ *  - If one of the other folders can't be opened, the message names that folder and says why (in the Trash,
+ *    deleted, or out of reach), instead of the same message for everything.
  * Version 30 (2026-11-12): a full review. Safer, and it looks and works like one tool.
  *  - Really gone: a page you didn't box used to be copied whole and then have its links and comments
  *    unhooked. Unhooked was not gone: a comment's author name, a link's address and (through a link to another
@@ -262,7 +268,7 @@
  */
 
 const APP = 'Anonymizer';
-const APP_VERSION = 30;
+const APP_VERSION = 31;
 const NAME_BOXES = true;       // Version 28: you box names in Check names; the tool doesn't swap them
 const PAPER_TESTS_OFF = true;   // Version 27: paper tests and quizzes are graded by hand, not in this tool   // Version 17: the app compares this with the newest version from Rowan
 const TAB_ROSTER = 'Roster';
@@ -7448,20 +7454,61 @@ function extOf_(name) {
 }
 
 let FOLDERS = null;   // version 29: opened once per run, not every time they are needed
+const FOLDER_LABELS = {   // version 31: what each folder is called in Drive, for messages
+  INBOX: '"1 Inbox - drop the Canvas zip here"',
+  READY: '"2 Ready for Claude"',
+  DONE: '"3 Processed originals (PRIVATE)"',
+  TEMP: '"_temp" (inside "3 Processed originals")'
+};
+/**
+ * Version 31: opens the four folders and says exactly which one is the problem.
+ * The _temp folder is only scratch space (copies made while cleaning, deleted after each run),
+ * so if it is missing or in the Trash a new one is made inside "3 Processed originals" and used from then on.
+ * Before, any one folder that couldn't be opened gave "Folders not found. Run Set up first." on every button.
+ */
 function folders_() {
   if (FOLDERS) return FOLDERS;
-  const p = PropertiesService.getDocumentProperties().getProperties();
-  try {
-    FOLDERS = {
-      inbox: DriveApp.getFolderById(p.INBOX),
-      ready: DriveApp.getFolderById(p.READY),
-      done: DriveApp.getFolderById(p.DONE),
-      temp: DriveApp.getFolderById(p.TEMP)
-    };
-    return FOLDERS;
-  } catch (e) {
-    throw new Error('Folders not found. Run Anonymizer > Set up first.');
+  const props = PropertiesService.getDocumentProperties();
+  const p = props.getProperties();
+  if (!p.INBOX && !p.READY && !p.DONE) {
+    throw new Error('This Sheet doesn\'t know where its folders are. If this is the Sheet you always use, run Anonymizer > Set up. ' +
+      'If it is a copy, open the original Anonymizer Sheet instead (a copy doesn\'t carry the folder links).');
   }
+  const open = key => {
+    if (!p[key]) return { err: 'no link to it is saved in this Sheet' };
+    try {
+      const folder = DriveApp.getFolderById(p[key]);
+      let trashed = false;
+      try { trashed = folder.isTrashed(); } catch (e) { /* treat as fine */ }
+      return { folder: folder, trashed: trashed };
+    } catch (e) { return { err: (e && e.message) ? e.message : String(e) }; }
+  };
+  const got = { INBOX: open('INBOX'), READY: open('READY'), DONE: open('DONE'), TEMP: open('TEMP') };
+
+  if ((got.TEMP.err || got.TEMP.trashed) && got.DONE.folder && !got.DONE.trashed) {
+    try {
+      let t = null;
+      const it = got.DONE.folder.getFoldersByName('_temp');
+      while (!t && it.hasNext()) { const c = it.next(); if (!c.isTrashed()) t = c; }
+      if (!t) t = got.DONE.folder.createFolder('_temp');
+      props.setProperty('TEMP', t.getId());
+      try { log_('', '', 'Folder', 'The _temp folder was missing, so a new one was made inside "3 Processed originals".'); } catch (e) { /* log is optional */ }
+      got.TEMP = { folder: t, trashed: false };
+    } catch (e) { got.TEMP = { err: 'it was missing and a new one could not be made (' + ((e && e.message) ? e.message : String(e)) + ')' }; }
+  }
+
+  const problems = [];
+  ['INBOX', 'READY', 'DONE', 'TEMP'].forEach(key => {
+    const g = got[key];
+    if (g.trashed) problems.push('The folder ' + FOLDER_LABELS[key] + ' is in the Trash. In Drive, click Trash on the left, right-click it and choose Restore.');
+    else if (g.err && key === 'TEMP' && (got.DONE.err || got.DONE.trashed)) { /* made again once "3 Processed originals" is back */ }
+    else if (g.err) problems.push('The tool can\'t open the folder ' + FOLDER_LABELS[key] + ' (' + g.err + '). It may have been deleted for good, or moved somewhere your account can\'t reach.');
+  });
+  if (problems.length) {
+    throw new Error(problems.join('\n') + '\nNothing was changed. Don\'t run Set up: tell Rowan this message.');
+  }
+  FOLDERS = { inbox: got.INBOX.folder, ready: got.READY.folder, done: got.DONE.folder, temp: got.TEMP.folder };
+  return FOLDERS;
 }
 
 function ensureSheet_(name, headers) {
