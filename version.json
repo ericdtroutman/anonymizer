@@ -1,7 +1,7 @@
 {
-  "version": 31,
-  "date": "2026-12-07",
-  "notes": "Fixes \"Folders not found\" on every button. If the _temp scratch folder goes missing, the tool now makes a new one by itself. If another folder is missing, the message says which one and why.",
+  "version": 32,
+  "date": "2026-12-09",
+  "notes": "Paper tests are back, with less work: Download for Rowan makes the zip for you, Match names skips the steps that don't need you and remembers your name line, and a Class report shows what to reteach.",
   "scopes": [
     "https://www.googleapis.com/auth/spreadsheets",
     "https://www.googleapis.com/auth/drive",

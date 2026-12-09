@@ -61,6 +61,16 @@
  *  is (the tool fills in the names it could read). The name area is painted
  *  white and the page saved as a flat picture, so the name is really gone.
  *  A test where a name still shows up is held back, NOT sent to Claude.
+ * Version 32 (2026-12-09): paper tests are back, with less work for you.
+ *  - Download for Rowan: one button on a test's card makes a zip of the coded tests (plus the answer key,
+ *    notes and blank test) in your browser and saves it to your computer. Drag it into your Rowan chat and say
+ *    "grade." Big classes come as two zips so each fits in the chat.
+ *  - Match names asks less: when the stack splits evenly, the window skips "where tests start", and it
+ *    remembers your name line from last time, so it opens on "Who is it". Tests whose name the tool read are
+ *    filled in and listed below the ones that need you.
+ *  - After you upload the class scan, a "Match names now" button takes you straight there.
+ *  - Class report: each graded test's card shows which questions the class missed most, the most common wrong
+ *    answer on each, and who scored lowest (names show only to you).
  * Version 31 (2026-12-07): a missing folder no longer stops everything.
  *  - The _temp folder (scratch space inside "3 Processed originals") had gone missing, and every button
  *    said "Folders not found. Run Anonymizer > Set up first." Now, if _temp is missing or in the Trash, the
@@ -268,9 +278,9 @@
  */
 
 const APP = 'Anonymizer';
-const APP_VERSION = 31;
+const APP_VERSION = 32;
 const NAME_BOXES = true;       // Version 28: you box names in Check names; the tool doesn't swap them
-const PAPER_TESTS_OFF = true;   // Version 27: paper tests and quizzes are graded by hand, not in this tool   // Version 17: the app compares this with the newest version from Rowan
+const PAPER_TESTS_OFF = false;  // Version 27 turned paper tests off; version 32 turns them back on (true hides them again)   // Version 17: the app compares this with the newest version from Rowan
 const TAB_ROSTER = 'Roster';
 const TAB_KEY = 'Key';
 const TAB_RESULTS = 'Results';
@@ -1171,6 +1181,7 @@ function matchData(run) {
     run: run,
     pages: pages.map(p => ({ seq: p.seq, fileId: p.fileId, guess: p.guess, name: p.name, blank: p.words.split(' ').filter(Boolean).length < 5 })),
     starts: suggestStarts_(pages),
+    area: matchArea_(),   // version 32
     students: students.slice().sort((a, b) => a.raw.localeCompare(b.raw))
       .map(s => ({ id: s.id, label: s.raw, taken: !!taken[s.id] }))
   };
@@ -1393,8 +1404,23 @@ function cleanupScanRuns_(f, plan) {
   });
 }
 
-function matchHtml_() {
-  return '<!doctype html><html><head><meta charset="utf-8">' + pdfHead_(false) + '</head>' + MATCH_PAGE_HTML + '</html>';
+function matchHtml_(run) {
+  return '<!doctype html><html><head><meta charset="utf-8">' + pdfHead_(false, String(run || '')) + '</head>' + MATCH_PAGE_HTML + '</html>';
+}
+
+/* Version 32: the name line is remembered, so the next test can skip that step. */
+function matchArea_() {
+  try {
+    const a = JSON.parse(PropertiesService.getDocumentProperties().getProperty('MATCH_AREA') || 'null');
+    return a && Number(a.strip) > 0.01 && Number(a.strip) < 0.7 ? { strip: Number(a.strip), blankAll: !!a.blankAll } : null;
+  } catch (e) { return null; }
+}
+/** Saves where the name line was (a fraction of the page from the top). Through rpc. */
+function matchRemember(strip, blankAll) {
+  const s = Number(strip);
+  if (!(s > 0.01 && s < 0.7)) return { ok: false };
+  PropertiesService.getDocumentProperties().setProperty('MATCH_AREA', JSON.stringify({ strip: Math.round(s * 1000) / 1000, blankAll: !!blankAll }));
+  return { ok: true };
 }
 
 const MATCH_PAGE_HTML = `
@@ -1465,7 +1491,11 @@ var S = { step: 0, run: '', pages: [], starts: {}, students: [], strip: 0.12, bl
 
 function steps(){
   var b = $('steps'); b.innerHTML = '';
-  STEPS.forEach(function(t, i){ b.appendChild(el('span', i === S.step ? 'on' : (i < S.step ? 'done' : ''), (i + 1) + '. ' + t)); });
+  STEPS.forEach(function(t, i){
+    var c = el('span', i === S.step ? 'on' : (i < S.step ? 'done' : ''), (i + 1) + '. ' + t);
+    if (i < 3 && i !== S.step && S.pages.length) { c.style.cursor = 'pointer'; c.title = 'Go to this step'; c.onclick = function(){ go(i); }; }   /* version 32 */
+    b.appendChild(c);
+  });
   if (S.run) b.appendChild(el('span', 'run', S.run));
   $('back').disabled = S.step === 0;
 }
@@ -1521,6 +1551,7 @@ function tests(){
 
 /* ---------- step 0: pick the test, then load ---------- */
 call('matchList').then(function(list){
+  if (typeof RUN !== 'undefined' && RUN && list.some(function(x){ return x.run === RUN; })) return load(RUN);   /* version 32: opened from a test's card */
   if (!list.length) { $('body').innerHTML = ''; $('body').appendChild(el('div', 'center', 'No scanned tests are ready yet. Put the class scan in the test’s scan folder (Anonymizer > Paper tests > Make a scan folder), wait for auto-run or click Process the Inbox, then open this again.')); $('next').disabled = true; $('back').disabled = true; return; }
   if (list.length === 1) return load(list[0].run);
   var b = $('body'); b.innerHTML = '';
@@ -1537,7 +1568,14 @@ function load(run){
     S.pages = d.pages; S.students = d.students; S.starts = {};
     (d.starts || [0]).forEach(function(i){ S.starts[i] = true; });
     S.guessStarts = JSON.parse(JSON.stringify(S.starts));
-    say(''); go(0);
+    /* Version 32: skip the steps that don't need you. An even split (every test the same number of pages, no more
+       tests than students) skips "where tests start"; the name line from last time skips "name area". */
+    if (d.area) { S.strip = d.area.strip; S.blankAll = d.area.blankAll; }
+    var t = tests(), sizes = {};
+    t.forEach(function(x){ sizes[x.pages.length] = true; });
+    S.even = t.length > 1 && Object.keys(sizes).length === 1 && t.length <= S.students.length;
+    S.skipSplit = S.even; S.skipStrip = S.even && !!d.area;
+    say(''); go(S.skipSplit ? (S.skipStrip ? 2 : 1) : 0);
   }).catch(function(e){ say(e.message || String(e), true); });
 }
 
@@ -1547,6 +1585,26 @@ function go(n){
   [stepSplit, stepStrip, stepWho, stepSave][n]();
 }
 $('back').onclick = function(){ if (S.step > 0) go(S.step - 1); };
+
+/* Version 32: says what was skipped, with a way back */
+function skipNote(b, here){
+  var bits = [];
+  if (S.skipSplit && here >= 1) {
+    var t = tests();
+    bits.push(['Split into ' + t.length + ' tests of ' + t[0].pages.length + ' page' + (t[0].pages.length === 1 ? '' : 's') + ' each. ', 'Check the split', 0]);
+  }
+  if (S.skipStrip && here >= 2) bits.push(['Name area: the same as last time. ', 'Change it', 1]);
+  if (!bits.length) return;
+  var p = el('p', 'lead'); p.style.cssText = 'background:var(--blue-soft);border-radius:6px;padding:8px 12px;color:var(--fg)';
+  bits.forEach(function(x, i){
+    if (i) p.appendChild(document.createTextNode(' '));
+    p.appendChild(document.createTextNode(x[0]));
+    var a = el('button', '', x[1]); a.type = 'button'; a.style.cssText = 'padding:2px 8px;font-size:13px';
+    a.onclick = function(){ if (x[2] === 0) S.skipSplit = false; else S.skipStrip = false; go(x[2]); };
+    p.appendChild(a);
+  });
+  b.appendChild(p);
+}
 
 /* ---------- step 1: where each test starts ---------- */
 function stepSplit(){
@@ -1594,7 +1652,8 @@ function stepStrip(){
   var b = $('body'); b.innerHTML = '';
   var t = tests();
   b.appendChild(el('h2', '', 'Drag the red line just below where the name is written'));
-  b.appendChild(el('p', 'lead', 'Everything above the line is blanked out on the first page of every test. Leave the first question below the line. The small pages on the right show other students’ tests, so you can check their names are covered too.'));
+  skipNote(b, 1);
+  b.appendChild(el('p', 'lead', 'Everything above the line is blanked out on the first page of every test. Leave the first question below the line. The small pages on the right show other students’ tests, so you can check their names are covered too. The tool remembers this line: if your next test has the name in the same spot, you can skip this step.'));
   var row = el('div', 'row'); b.appendChild(row);
   var big = el('div', 'big'); var cv = el('canvas'); big.appendChild(cv);
   var shade = el('div', 'shade'); big.appendChild(shade);
@@ -1632,16 +1691,30 @@ function stepStrip(){
 }
 
 /* ---------- step 3: who is each test ---------- */
+/* Version 32: tests the tool could read a name on are filled in and listed after the ones that need you */
 function stepWho(){
   var b = $('body'); b.innerHTML = '';
   var t = tests();
   b.appendChild(el('h2', '', 'Whose test is each one?'));
-  b.appendChild(el('p', 'lead', 'The tool read the names it could and filled those in (green). Check each one and fill in the rest. Pick “Not sure” to keep a test out and grade it by hand.'));
-  var grid = el('div', 'who'); b.appendChild(grid);
-  var selects = [];
-  var jobs = [];
+  skipNote(b, 2);
+  var known = {};
+  S.students.forEach(function(s){ known[s.id] = s; });
+  t.forEach(function(x){ var p = S.pages[x.first]; if (S.who[x.first] === undefined && p.guess && known[p.guess] && !known[p.guess].taken) S.who[x.first] = p.guess; });
+  var guessed = {};
+  t.forEach(function(x){ var g = S.pages[x.first].guess; if (g && S.who[x.first] === g) guessed[g] = (guessed[g] || 0) + 1; });
+  var sure = [], need = [];
+  S.sure = S.sure || {};   /* each test stays in the list it started in, so nothing jumps around when you come back */
   t.forEach(function(x, k){
-    var p = S.pages[x.first];
+    var g = S.pages[x.first].guess;
+    if (S.sure[x.first] === undefined) S.sure[x.first] = !!g && S.who[x.first] === g && guessed[g] === 1;
+    (S.sure[x.first] ? sure : need).push({ x: x, k: k });
+  });
+  b.appendChild(el('p', 'lead', need.length
+    ? need.length + ' test' + (need.length === 1 ? '' : 's') + ' need' + (need.length === 1 ? 's' : '') + ' you: pick the student. ' + (sure.length ? sure.length + ' more ' + (sure.length === 1 ? 'is' : 'are') + ' filled in from the name the tool read (below). Glance down that list too. ' : '') + 'Pick “Not sure” to keep a test out and grade it by hand.'
+    : 'The tool read the name on every test and filled them all in. Glance down the list: the name on the left should match the pick on the right.'));
+  var selects = [], jobs = [];
+  function row(grid, item){
+    var x = item.x, k = item.k, p = S.pages[x.first];
     var n = el('div', 'n', 'Test ' + (k + 1)); n.appendChild(el('small', '', x.pages.length + ' page' + (x.pages.length === 1 ? '' : 's')));
     var crop = el('div', 'crop'); var cv = el('canvas'); crop.appendChild(cv);
     var cell = el('div'); var sel = el('select');
@@ -1650,13 +1723,22 @@ function stepWho(){
     S.students.forEach(function(s){ var o = el('option', '', s.label + (s.taken ? '  (already saved)' : '')); o.value = s.id; sel.appendChild(o); });
     var key = x.first;
     if (S.who[key] !== undefined) sel.value = S.who[key];
-    else if (p.guess && S.students.some(function(s){ return s.id === p.guess; })) { sel.value = p.guess; S.who[key] = p.guess; }
     var note = el('div', ''); cell.appendChild(sel); cell.appendChild(note);
     sel.onchange = function(){ S.who[key] = sel.value; check(); };
-    selects.push({ sel: sel, note: note, key: key, guessed: p.guess && sel.value === p.guess });
+    selects.push({ sel: sel, note: note, key: key, guess: p.guess || '' });
     grid.appendChild(n); grid.appendChild(crop); grid.appendChild(cell);
     jobs.push(function(){ return draw(p, cv, 900, { top: 0, bottom: Math.min(1, S.strip + 0.05) }); });
-  });
+  }
+  if (need.length) {
+    if (sure.length) b.appendChild(el('h2', '', 'Needs you')).style.cssText = 'font-size:15px;margin:6px 0 8px';
+    var g1 = el('div', 'who'); b.appendChild(g1);
+    need.forEach(function(it){ row(g1, it); });
+  }
+  if (sure.length) {
+    if (need.length) b.appendChild(el('h2', '', 'Filled in from the name the tool read')).style.cssText = 'font-size:15px;margin:22px 0 8px';
+    var g2 = el('div', 'who'); b.appendChild(g2);
+    sure.forEach(function(it){ row(g2, it); });
+  }
   function check(){
     var used = {};
     selects.forEach(function(x){ if (x.sel.value && x.sel.value !== 'hold') used[x.sel.value] = (used[x.sel.value] || 0) + 1; });
@@ -1665,7 +1747,7 @@ function stepWho(){
       x.note.className = ''; x.note.textContent = '';
       if (!x.sel.value) missing++;
       else if (x.sel.value !== 'hold' && used[x.sel.value] > 1) { dup++; x.note.className = 'warn'; x.note.textContent = 'This student is picked for more than one test.'; }
-      else if (x.guessed && x.sel.value === S.pages[x.key].guess) { x.note.className = 'guess'; x.note.textContent = 'Filled in from the name the tool read. Check it.'; }
+      else if (x.guess && x.sel.value === x.guess) { x.note.className = 'guess'; x.note.textContent = 'Filled in from the name the tool read.'; }
     });
     $('next').disabled = missing > 0 || dup > 0;
     say(missing ? missing + ' test(s) still need a student.' : (dup ? 'One student is picked twice.' : 'All set. Next removes the names and saves.'), dup > 0);
@@ -1685,6 +1767,7 @@ function stepSave(){
   var out = el('div', 'box', ''); out.style.display = 'none'; b.appendChild(out);
   $('next').onclick = function(){
     $('next').disabled = true; $('back').disabled = true;
+    call('rpc', 'matchRemember', [S.strip, S.blankAll]).catch(function(){});   /* version 32 */
     /* Version 25: three tests save at once, then the coded PDFs are built four at a time */
     var savedTests = [], doneCount = 0, failed = null;
     function saveOne(x){
@@ -4472,6 +4555,7 @@ function webBringIn() {
   return { ok: true, text: n < 0 ? 'There is no Claude Grades Sheet yet.' : n + ' grade(s) added or updated in the Results tab.' };
 }
 function webScanFolder(value) {
+  if (PAPER_TESTS_OFF) return { ok: false, error: 'Paper tests are turned off in this version of the tool.' };
   try {
     value = String(value || '').trim();
     const run = (/^(saved|canvas):/.test(value) || /courses\/\d+\/assignments\/\d+/.test(value)) ? resolveCanvasAssignment_(value).name : resolveAssignmentName_(value);
@@ -4565,7 +4649,7 @@ async function webProcess_(looseRun) {
 
 /** The Review or Match window, to show inside the web page. */
 function webView(name, run) {
-  const html = name === 'review' ? reviewHtml_() : name === 'match' ? matchHtml_() : name === 'viewer' ? viewerHtml_(run) : name === 'check' ? checkHtml_(run) : '';
+  const html = name === 'review' ? reviewHtml_() : name === 'match' ? matchHtml_(run) : name === 'viewer' ? viewerHtml_(run) : name === 'check' ? checkHtml_(run) : '';
   if (!html) throw new Error('Unknown page.');
   if (name === 'review') ensureReviewTab_();
   if (name === 'viewer') ensureMarksTab_();
@@ -4695,6 +4779,121 @@ function webUploadChunk(token, start, b64) {
 }
 
 /** A held test you checked: it has no name, so it goes to "2 Ready for Claude/<test>" for Rowan. */
+/* ---------- version 32: Download for Rowan, and the class report ---------- */
+
+/**
+ * What goes in Rowan's zip for one assignment: the coded files not graded yet (all of them if every one is
+ * graded, for a regrade), and the answer key, grading notes and blank test. Only files in "2 Ready for Claude".
+ * Your browser downloads them straight from Drive and zips them. Through rpc.
+ */
+function webRowanFiles(run) {
+  run = String(run || '').trim();
+  const f = folders_();
+  let readyFo = null;
+  const it = f.ready.getFoldersByName(run);
+  while (it.hasNext()) { const x = it.next(); if (!x.isTrashed()) { readyFo = x; break; } }
+  if (!readyFo) return { ok: false, error: 'There is nothing for "' + run + '" in "2 Ready for Claude" yet.' };
+  const graded = {};
+  const gs = claudeGradesSheet_();
+  if (gs) gs.getDataRange().getValues().slice(1).forEach(r => {
+    if (String(r[0]).trim() === run && String(r[1]).trim() && String(r[2]).trim() !== '') graded[String(r[1]).trim().toUpperCase()] = true;
+  });
+  const coded = codedFiles_(readyFo);
+  let pick = coded.filter(x => !graded[x.code]);
+  const all = !pick.length;
+  if (all) pick = coded;
+  if (!pick.length) return { ok: false, error: 'There are no coded files for "' + run + '" in "2 Ready for Claude".' };
+  const files = pick.map(x => ({ id: x.id, name: x.name, folder: x.added || '', mime: x.mime, size: x.size }));
+  const teacher = filesMatching_(readyFo, /^(answer key|grading notes|blank test)/i)
+    .map(fl => ({ id: fl.getId(), name: fl.getName(), folder: '', mime: fl.getMimeType(), size: fl.getSize(), teacher: true }));
+  const codes = {};
+  pick.forEach(x => { codes[x.code] = true; });
+  return { ok: true, run: run, files: teacher.concat(files), students: Object.keys(codes).length, all: all };
+}
+
+/** "Q1 1/1, Q2 0/1, Q3 2/3 (Review)" -> [{ key: 'q1', label: 'Q1', points: 1, possible: 1 }, ...] */
+function breakdownParts_(text) {
+  const out = [];
+  const rx = /\b(Q\d+[a-z]?)\s+([0-9.]+)\s*\/\s*([0-9.]+)/gi;
+  let m;
+  while ((m = rx.exec(String(text || ''))) !== null) out.push({ key: m[1].toLowerCase(), label: m[1].toUpperCase(), points: Number(m[2]), possible: Number(m[3]) });
+  return out;
+}
+
+/**
+ * The class report for a graded test, from the Claude Grades Sheet (scores, the question-by-question breakdown,
+ * Rowan's short note of each wrong answer on the Marks tab) and the Key tab (names, shown only to you). Through rpc.
+ * Points follow your Review choices and mark changes, since those update the breakdown.
+ */
+function webTestReport(run) {
+  run = String(run || '').trim();
+  const book = claudeGradesBook_();
+  const gs = claudeGradesSheet_();
+  if (!book || !gs) return { ok: false, error: 'There is no Claude Grades Sheet yet.' };
+  const names = {};
+  ss_().getSheetByName(TAB_KEY).getDataRange().getValues().slice(1).forEach(r => {
+    if (String(r[0]) === run && String(r[2]).trim() && !/^UNMATCHED: /.test(String(r[2]))) names[String(r[1]).trim().toUpperCase()] = String(r[2]).trim();
+  });
+  const students = [], qs = {};
+  gs.getDataRange().getValues().slice(1).forEach(r => {
+    if (String(r[0]).trim() !== run) return;
+    const code = String(r[1]).trim().toUpperCase();
+    const score = num_(r[2]);
+    if (!code || score === null) return;
+    const curved = String(r[6] || '').trim() === CURVE_LABEL;
+    const raw = curved && num_(r[5]) !== null ? num_(r[5]) : score;
+    const parts = breakdownParts_(r[4]);
+    const total = curveTotal_(r);
+    students.push({ code: code, name: names[code] || '', score: score, raw: raw, curved: curved, total: total,
+      pct: total ? Math.round(1000 * raw / total) / 10 : null });
+    parts.forEach(q => {
+      const x = qs[q.key] || (qs[q.key] = { key: q.key, label: q.label, possible: q.possible, earned: 0, worth: 0, n: 0, full: 0, part: 0, none: 0, wrong: {} });
+      x.n++; x.earned += q.points; x.worth += q.possible; x.possible = Math.max(x.possible, q.possible);
+      if (q.points >= q.possible) x.full++; else if (q.points > 0) x.part++; else x.none++;
+    });
+  });
+  if (!students.length) return { ok: false, error: 'Rowan has no grades for "' + run + '" yet.' };
+  // Rowan's short note of each wrong answer (Marks tab, column L), and a fuller question label (column H)
+  const mk = book.getSheetByName(MARKS_TAB);
+  if (mk) {
+    const lastAnswer = {};
+    mk.getDataRange().getValues().slice(1).forEach(r => {
+      if (String(r[0]).trim() !== run || !String(r[7]).trim()) return;
+      const key = qKey_(r[7]);
+      const q = qs[key];
+      if (!q) return;
+      const label = String(r[7]).trim();
+      if (label.length > q.label.length) q.label = label;
+      const mp = markPoints_(r);
+      const ans = String(r[11] || '').trim();
+      if (ans && mp.points !== null && mp.possible !== null && mp.points < mp.possible) lastAnswer[String(r[1]).trim().toUpperCase() + '|' + key] = ans;
+    });
+    Object.keys(lastAnswer).forEach(k => {
+      const q = qs[k.split('|')[1]];
+      const a = lastAnswer[k], norm = a.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+      const w = q.wrong[norm] || (q.wrong[norm] = { answer: a, count: 0 });
+      w.count++;
+    });
+  }
+  let waiting = 0;
+  const rv = book.getSheetByName(REVIEW_TAB);
+  if (rv) rv.getDataRange().getValues().slice(1).forEach(r => { if (String(r[0]).trim() === run && String(r[1]).trim() && String(r[9]).trim() === '') waiting++; });
+  const qnum = k => { const m = k.match(/\d+/); return m ? Number(m[0]) : 0; };
+  const questions = Object.keys(qs).map(k => {
+    const q = qs[k];
+    const wrong = Object.keys(q.wrong).map(x => q.wrong[x]).sort((a, b) => b.count - a.count).slice(0, 3);
+    return { key: q.key, label: q.label, possible: q.possible, n: q.n, full: q.full, part: q.part, none: q.none,
+      pct: q.worth ? Math.round(1000 * q.earned / q.worth) / 10 : null, wrong: wrong };
+  }).sort((a, b) => qnum(a.key) - qnum(b.key) || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+  students.sort((a, b) => (a.pct === null ? 999 : a.pct) - (b.pct === null ? 999 : b.pct) || a.name.localeCompare(b.name));
+  const pcts = students.map(x => x.pct).filter(x => x !== null).sort((a, b) => a - b);
+  const mid = pcts.length ? (pcts.length % 2 ? pcts[(pcts.length - 1) / 2] : (pcts[pcts.length / 2 - 1] + pcts[pcts.length / 2]) / 2) : null;
+  return { ok: true, run: run, students: students, questions: questions, waiting: waiting,
+    average: pcts.length ? Math.round(10 * pcts.reduce((s, x) => s + x, 0) / pcts.length) / 10 : null,
+    median: mid === null ? null : Math.round(10 * mid) / 10, curved: students.some(x => x.curved),
+    answers: questions.some(q => q.wrong.length) };
+}
+
 function webReleaseHeld(run, fileId) {
   run = String(run || '');
   const file = DriveApp.getFileById(String(fileId));
@@ -4725,7 +4924,7 @@ function webReleaseHeld(run, fileId) {
  */
 
 const MARKS_TAB = 'Marks';
-const MARKS_HEADERS = ['Assignment', 'Code', 'Page', 'X (0 left, 1 right)', 'Y (0 top, 1 bottom)', 'Mark (check, x, partial, note, score)', 'Text', 'Question', 'Points', 'Possible', 'Changed by Eric'];
+const MARKS_HEADERS = ['Assignment', 'Code', 'Page', 'X (0 left, 1 right)', 'Y (0 top, 1 bottom)', 'Mark (check, x, partial, note, score)', 'Text', 'Question', 'Points', 'Possible', 'Changed by Eric', 'Answer (short)'];
 
 function ensureMarksTab_() {
   const book = claudeGradesBook_();
@@ -4735,6 +4934,8 @@ function ensureMarksTab_() {
     sh = book.insertSheet(MARKS_TAB, book.getSheets().length);
     sh.getRange(1, 1, 1, MARKS_HEADERS.length).setValues([MARKS_HEADERS]).setFontWeight('bold').setBackground('#e8eef7');
     sh.setFrozenRows(1);
+  } else if (String(sh.getRange(1, MARKS_HEADERS.length).getValue()).trim() === '') {   // version 32: the new last column
+    sh.getRange(1, MARKS_HEADERS.length).setValue(MARKS_HEADERS[MARKS_HEADERS.length - 1]).setFontWeight('bold').setBackground('#e8eef7');
   }
   return sh;
 }
@@ -6006,7 +6207,9 @@ function paper(){
 function clean(looseRun, rounds, after){
   rounds = rounds || 0;
   var token = String(Date.now()) + Math.random().toString(36).slice(2);
-  busy(after ? 'Get projects from Canvas' : 'Get files ready', rounds ? 'Still working (Google makes the tool take breaks on big batches)...'
+  var scanRun = after && after.scan;   /* version 32 */
+  busy(scanRun ? 'Read the class scan' : after ? 'Get projects from Canvas' : 'Get files ready', rounds ? 'Still working (Google makes the tool take breaks on big batches)...'
+    : scanRun ? 'Reading each page and the names on them. A class set takes a few minutes...'
     : after ? 'Pulled. Now getting the files ready for you to check for names. This can take a few minutes...' : 'Getting the files ready for you to check for names. This can take a few minutes...');
   var handle = function(r){
     if (!r || r.ok === undefined) return poll(token, 0).then(handle);
@@ -6021,10 +6224,19 @@ function clean(looseRun, rounds, after){
       return;
     }
     if (r.more && rounds < 15) return clean(looseRun, rounds + 1, after);
+    if (scanRun) return scansReady(scanRun, r);
     if (after) return pulledAndReady(after.pulled, r);
     showResult('Get files ready', r);
   };
   call('webProcess', token, looseRun || '').then(handle).catch(function(e){ poll(token, 0).then(function(r){ if (r) handle(r); else fail('Get files ready')(e); }); });
+}
+/* Version 32: after the class scan is read, a button straight into Match names */
+function scansReady(run, r){
+  var d = openDialog('Read the class scan');
+  if (r && r.ok === false) { var e = el('p'); e.style.color = 'var(--red)'; e.textContent = r.error; d.appendChild(e); buttons(d, [{ label: 'OK', cls: 'go', fn: function(){ closeDialog(); refresh(); } }]); return; }
+  d.appendChild(el('p', '', (r && r.text) || 'The pages are read.'));
+  buttons(d, [{ label: 'Later', fn: function(){ closeDialog(); refresh(); } },
+    { label: 'Match names now', cls: 'go', fn: function(){ closeDialog(); openView('match', 'Match names: ' + run, run); } }]);
 }
 /* Version 29: one result for Pull and getting ready, with a button straight into Check names */
 function pulledAndReady(pulled, r){
@@ -6122,7 +6334,7 @@ function uploadScan(run){
     if (kf.files[0]) chain = chain.then(function(){ err.textContent = 'Uploading the answer key...'; var base = doneBytes; return uploadFile('key', run, kf.files[0], function(n){ fill.style.width = (100 * (base + n) / total) + '%'; }); });
     else if (kt.value.trim()) chain = chain.then(function(){ return call('webSaveKeyText', run, kt.value); });
     chain = chain.then(function(){ return nf.save(function(t){ err.textContent = t; }); });
-    chain.then(function(){ clean(); }).catch(function(e){ err.style.color = ''; err.textContent = 'Upload stopped: ' + errText(e); row.querySelectorAll('button').forEach(function(b){ b.disabled = false; }); });
+    chain.then(function(){ clean('', 0, { scan: run }); }).catch(function(e){ err.style.color = ''; err.textContent = 'Upload stopped: ' + errText(e); row.querySelectorAll('button').forEach(function(b){ b.disabled = false; }); });
   } }]);
 }
 
@@ -6179,6 +6391,139 @@ function keyDialog(a){
     }).catch(function(e){ err.style.color = ''; err.textContent = errText(e); });
   } });
   buttons(d, list);
+}
+
+/* ---------- version 32: Download for Rowan ---------- */
+function isTest(a){ return !!(a.paper || a.key || a.notes || a.tests); }
+/* A zip with no squeezing (PDFs and pictures are already squeezed), made right here in your browser */
+var CRC_T = null;
+function crc32(u8){
+  if (!CRC_T) { CRC_T = new Uint32Array(256); for (var n = 0; n < 256; n++) { var c = n; for (var k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1); CRC_T[n] = c >>> 0; } }
+  var crc = 0xFFFFFFFF;
+  for (var i = 0; i < u8.length; i++) crc = CRC_T[(crc ^ u8[i]) & 255] ^ (crc >>> 8);
+  return (crc ^ 0xFFFFFFFF) >>> 0;
+}
+function zipStore(entries){
+  var enc = new TextEncoder(), parts = [], central = [], offset = 0, now = new Date();
+  var tm = ((now.getHours() << 11) | (now.getMinutes() << 5) | (now.getSeconds() >> 1)) & 0xFFFF;
+  var dt = (((now.getFullYear() - 1980) << 9) | ((now.getMonth() + 1) << 5) | now.getDate()) & 0xFFFF;
+  entries.forEach(function(e){
+    var nm = enc.encode(e.name), crc = crc32(e.data), sz = e.data.length;
+    var h = new DataView(new ArrayBuffer(30));
+    h.setUint32(0, 0x04034b50, true); h.setUint16(4, 20, true); h.setUint16(6, 0x0800, true); h.setUint16(8, 0, true);
+    h.setUint16(10, tm, true); h.setUint16(12, dt, true); h.setUint32(14, crc, true); h.setUint32(18, sz, true); h.setUint32(22, sz, true);
+    h.setUint16(26, nm.length, true); h.setUint16(28, 0, true);
+    parts.push(h.buffer, nm, e.data);
+    var c = new DataView(new ArrayBuffer(46));
+    c.setUint32(0, 0x02014b50, true); c.setUint16(4, 20, true); c.setUint16(6, 20, true); c.setUint16(8, 0x0800, true); c.setUint16(10, 0, true);
+    c.setUint16(12, tm, true); c.setUint16(14, dt, true); c.setUint32(16, crc, true); c.setUint32(20, sz, true); c.setUint32(24, sz, true);
+    c.setUint16(28, nm.length, true); c.setUint32(42, offset, true);
+    central.push(c.buffer, nm);
+    offset += 30 + nm.length + sz;
+  });
+  var cd = central.reduce(function(n, x){ return n + x.byteLength; }, 0);
+  var end = new DataView(new ArrayBuffer(22));
+  end.setUint32(0, 0x06054b50, true); end.setUint16(8, entries.length, true); end.setUint16(10, entries.length, true);
+  end.setUint32(12, cd, true); end.setUint32(16, offset, true);
+  return new Blob(parts.concat(central, [end.buffer]), { type: 'application/zip' });
+}
+function safeName(t){ return String(t).split('').map(function(ch){ return ('/:*?"<>|'.indexOf(ch) > -1 || ch.charCodeAt(0) === 92 || ch.charCodeAt(0) < 32) ? '-' : ch; }).join('').trim() || 'Assignment'; }
+var DTOKEN = null, DTOKEN_AT = 0;
+function driveToken(){ if (DTOKEN && Date.now() - DTOKEN_AT < 40 * 60 * 1000) return DTOKEN; DTOKEN_AT = Date.now(); DTOKEN = rpc('webDriveToken').catch(function(e){ DTOKEN = null; throw e; }); return DTOKEN; }
+/* One file's bytes, straight from Drive. A Google Doc (a typed key) comes as a PDF. */
+function driveFile(f){
+  var google = String(f.mime || '').indexOf('application/vnd.google-apps.') === 0;
+  var url = 'https://www.googleapis.com/drive/v3/files/' + encodeURIComponent(f.id) + (google ? '/export?mimeType=application%2Fpdf' : '?alt=media');
+  return driveToken().then(function(t){ return fetch(url, { headers: { Authorization: 'Bearer ' + t } }); })
+    .then(function(r){ if (!r.ok) throw new Error('Drive said ' + r.status + ' for ' + f.name); return r.arrayBuffer(); })
+    .then(function(b){ return { data: new Uint8Array(b), name: google && !/[.]pdf$/i.test(f.name) ? f.name + '.pdf' : f.name }; });
+}
+var ZIP_MAX = 25 * 1024 * 1024;   /* each zip stays under the chat's upload limit */
+function rowanZip(a){
+  var line = busy('Download for Rowan', 'Finding the coded files...');
+  var text = line.lastChild;
+  rpc('webRowanFiles', [a.run]).then(function(r){
+    if (!r || !r.ok) return showResult('Download for Rowan', r);
+    var got = [], i = 0;
+    function next(){
+      if (i >= r.files.length) return Promise.resolve();
+      var f = r.files[i++];
+      text.textContent = 'Downloading ' + i + ' of ' + r.files.length + ' from your Drive...';
+      return driveFile(f).then(function(x){ got.push({ name: safeName(r.run) + '/' + (f.folder ? safeName(f.folder) + '/' : '') + x.name, data: x.data, teacher: !!f.teacher }); }).then(next);
+    }
+    return next().then(function(){
+      text.textContent = 'Making the zip...';
+      var teacher = got.filter(function(x){ return x.teacher; }), work = got.filter(function(x){ return !x.teacher; });
+      var base = teacher.reduce(function(n, x){ return n + x.data.length; }, 0), groups = [[]], size = base;
+      work.forEach(function(x){
+        if (groups[groups.length - 1].length && size + x.data.length > ZIP_MAX) { groups.push([]); size = base; }
+        groups[groups.length - 1].push(x); size += x.data.length;
+      });
+      var zips = groups.map(function(g, k){
+        var blob = zipStore(teacher.concat(g));
+        var name = safeName(r.run) + ' for Rowan' + (groups.length > 1 ? ' part ' + (k + 1) + ' of ' + groups.length : '') + '.zip';
+        return { blob: blob, name: name, url: URL.createObjectURL(blob) };
+      });
+      zips.forEach(function(z){ var l = el('a'); l.href = z.url; l.download = z.name; l.style.display = 'none'; document.body.appendChild(l); l.click(); setTimeout(function(){ l.remove(); }, 2000); });
+      var d = openDialog('Download for Rowan');
+      var mb = function(n){ return n < 1048576 ? Math.max(1, Math.round(n / 1024)) + ' KB' : (Math.round(n / 104857.6) / 10) + ' MB'; };
+      d.appendChild(el('p', '', 'Saved to your Downloads folder: ' + plural(r.students, 'test') + (r.all ? ' (all of them: everything is already graded, so this is for a regrade)' : ' to grade') + (teacher.length ? ', with your ' + teacher.map(function(x){ return /answer key/i.test(x.name) ? 'answer key' : /grading notes/i.test(x.name) ? 'notes' : 'blank test'; }).join(', ') : '') + '.'));
+      zips.forEach(function(z){ var p = el('p'); var l = el('a', '', z.name); l.href = z.url; l.download = z.name; p.appendChild(l); p.appendChild(document.createTextNode(' (' + mb(z.blob.size) + ')')); d.appendChild(p); });
+      d.appendChild(el('p', 'hint', 'Not in your Downloads? Click the name above.'));
+      d.appendChild(el('p', '', 'Next: in your Rowan chat, click +, choose Upload from computer, pick ' + (zips.length > 1 ? 'both zips' : 'the zip') + ', and say “grade.” Only codes are in it, no names.'));
+      buttons(d, [{ label: 'OK', cls: 'go', fn: function(){ closeDialog(); refresh(); } }]);
+    });
+  }).catch(fail('Download for Rowan'));
+}
+
+/* ---------- version 32: the class report for a graded test ---------- */
+function testReport(a){
+  busy('Class report: ' + a.run, 'Adding it up...');
+  rpc('webTestReport', [a.run]).then(function(r){
+    if (!r || !r.ok) return showResult('Class report', r);
+    var d = openDialog('Class report: ' + a.run, true);
+    var pc = function(x){ return x === null || x === undefined ? '?' : (Math.round(x) + '%'); };
+    d.appendChild(el('p', '', plural(r.students.length, 'student') + '. Average ' + pc(r.average) + ', middle score ' + pc(r.median) + (r.curved ? ' (before the curve)' : '') + '.'
+      + (r.waiting ? ' ' + plural(r.waiting, 'answer') + (r.waiting === 1 ? ' is' : ' are') + ' still waiting in Review. Until you decide, ' + (r.waiting === 1 ? 'it counts' : 'they count') + ' Rowan’s suggested points.' : '')));
+    var low = r.questions.filter(function(q){ return q.pct !== null && q.pct < 70; }).slice().sort(function(x, y){ return x.pct - y.pct; }).slice(0, 3);
+    if (low.length) {
+      d.appendChild(el('h4', '', 'Reteach first')).style.margin = '14px 0 6px';
+      low.forEach(function(q){
+        var p = el('p'); p.style.margin = '4px 0';
+        p.appendChild(el('b', '', q.label + ': ' + pc(q.pct) + ' of the points.'));
+        if (q.wrong.length) p.appendChild(document.createTextNode(' Most common wrong answer: “' + q.wrong[0].answer + '” (' + plural(q.wrong[0].count, 'student') + ').'));
+        d.appendChild(p);
+      });
+    } else if (r.questions.length) d.appendChild(el('p', '', 'Every question got 70% of its points or more.'));
+    if (r.questions.length) {
+      d.appendChild(el('h4', '', 'Every question')).style.margin = '16px 0 6px';
+      var t = el('div'); t.style.cssText = 'display:grid;grid-template-columns:minmax(120px,1.3fr) 2fr 130px minmax(140px,2fr);gap:6px 12px;align-items:center;font-size:13px';
+      ['Question', 'Points earned', 'Right / part / wrong', 'Common wrong answers'].forEach(function(h){ t.appendChild(el('b', '', h)); });
+      r.questions.forEach(function(q){
+        t.appendChild(el('span', '', q.label + (q.possible ? ' (' + q.possible + ' pt' + (q.possible === 1 ? '' : 's') + ')' : '')));
+        var bar = el('div'); bar.style.cssText = 'display:flex;align-items:center;gap:8px';
+        var track = el('div'); track.style.cssText = 'flex:1;height:10px;background:var(--soft);border-radius:5px;overflow:hidden';
+        var fillq = el('i'); fillq.style.cssText = 'display:block;height:100%;width:' + Math.max(0, Math.min(100, q.pct || 0)) + '%;background:' + ((q.pct || 0) < 70 ? 'var(--red)' : 'var(--green)');
+        track.appendChild(fillq); bar.appendChild(track); bar.appendChild(el('span', '', pc(q.pct))); t.appendChild(bar);
+        t.appendChild(el('span', '', q.full + ' / ' + q.part + ' / ' + q.none));
+        t.appendChild(el('span', '', q.wrong.length ? q.wrong.map(function(w){ return '“' + w.answer + '” ' + w.count; }).join(', ') : '')).style.color = 'var(--muted)';
+      });
+      d.appendChild(t);
+      if (!r.answers) d.appendChild(el('p', 'hint', 'Rowan didn’t note the wrong answers for this test (tests graded before version 32), so that column is empty.')).style.marginTop = '8px';
+    } else d.appendChild(el('p', 'hint', 'Rowan’s grades for this test have no question-by-question breakdown, so only the scores are shown.'));
+    d.appendChild(el('h4', '', 'Lowest scores first')).style.margin = '16px 0 6px';
+    var s = el('div'); s.style.cssText = 'display:grid;grid-template-columns:1fr 110px 70px;gap:4px 12px;font-size:13px;max-height:260px;overflow:auto';
+    r.students.forEach(function(x){
+      var under = x.pct !== null && x.pct < 65;
+      var nm = el('span', '', x.name || x.code); if (under) nm.style.cssText = 'color:var(--red);font-weight:600';
+      s.appendChild(nm);
+      s.appendChild(el('span', '', (x.curved ? x.raw : x.score) + (x.total ? ' / ' + x.total : '') + (x.curved ? ' (curved ' + x.score + ')' : '')));
+      s.appendChild(el('span', '', pc(x.pct)));
+    });
+    d.appendChild(s);
+    d.appendChild(el('p', 'hint', 'Red: under 65%. Names show only here, in your account. Rowan never sees them.')).style.marginTop = '8px';
+    buttons(d, [{ label: 'Close', cls: 'go', fn: function(){ closeDialog(); } }]);
+  }).catch(fail('Class report'));
 }
 
 /* Tests held back because a name may still be on them */
@@ -6415,7 +6760,7 @@ function nextItems(){
   ST.assignments.forEach(function(a){
     if (a.next === 'old') return;
     if (a.inbox || a.scans || a.toBuild) out.push({ title: plural(a.inbox || a.scans || a.toBuild, 'new file') + ' to get ready', sub: a.run, label: 'Get files ready', fn: function(){ clean(); } });
-    if (a.toMatch) out.push({ title: a.toMatch + ' scanned pages to match to students', sub: a.run, label: 'Match names', fn: function(){ openView('match', 'Match names and remove them'); } });
+    if (a.toMatch) out.push({ title: a.toMatch + ' scanned pages to match to students', sub: a.run, label: 'Match names', fn: function(){ openView('match', 'Match names: ' + a.run, a.run); } });
     if (a.toCheck) {
       var left = a.toCheck - a.checked - (a.heldNames || 0);
       var title = left > 0 ? plural(left, 'file') + ' to check for names' : a.checked ? a.checked + ' checked and ready to commit' : plural(a.heldNames, 'file') + ' held back';
@@ -6425,7 +6770,8 @@ function nextItems(){
     if (a.review) out.push({ title: plural(a.review, 'answer') + ' Rowan was not sure about', sub: a.run, label: 'Review', fn: review });
     if (a.toSend && a.next === 'send') out.push({ title: plural(a.toSend, 'grade') + ' to send to Canvas', sub: a.run, label: 'Send to Canvas', fn: function(){ send(a); } });
     if (a.checks) out.push({ title: plural(a.checks, 'file') + ' flagged to look over', sub: a.run, label: 'See the work', fn: function(){ seeWork(a); } });
-    if (a.toGrade && a.next === 'rowan') out.push({ title: 'Waiting for Rowan: ' + a.toGrade + ' to grade', sub: a.run + '. Open your Rowan chat and say “grade.”', wait: true });
+    if (a.toGrade && a.next === 'rowan' && isTest(a)) out.push({ title: plural(a.toGrade, 'test') + ' ready for Rowan', sub: a.run + '. Download the zip, drag it into your Rowan chat and say “grade.”', label: 'Download for Rowan', fn: function(){ rowanZip(a); } });
+    else if (a.toGrade && a.next === 'rowan') out.push({ title: 'Waiting for Rowan: ' + a.toGrade + ' to grade', sub: a.run + '. Open your Rowan chat and say “grade.”', wait: true });
   });
   return out;
 }
@@ -6450,7 +6796,7 @@ function cardFor(a){
   var c = el('div', 'card');
   var top = el('div', 'top'); top.appendChild(el('span', 'name', a.run));
   if (a.paper) top.appendChild(el('span', 'chip paper', 'Paper test'));
-  var chip = CHIP[a.next] || ['', '']; top.appendChild(el('span', 'chip' + (chip[1] ? ' ' + chip[1] : ''), chip[0]));
+  var chip = (a.next === 'rowan' && isTest(a)) ? ['Needs you', 'you'] : (CHIP[a.next] || ['', '']);   // version 32: the download is yours to do top.appendChild(el('span', 'chip' + (chip[1] ? ' ' + chip[1] : ''), chip[0]));
   c.appendChild(top);
   var st = stepState(a), tr = el('div', 'track');
   STEP_NAMES.forEach(function(s){
@@ -6462,7 +6808,8 @@ function cardFor(a){
   var main = null;
   if (a.next === 'clean') main = ['Get files ready', function(){ clean(); }];
   else if (a.next === 'check') main = ['Check names (' + (a.checked ? a.checked + ' of ' : '') + a.toCheck + (a.checked ? ' checked' : '') + ')', function(){ checkNames(a); }];
-  else if (a.next === 'match') main = ['Match names (' + a.toMatch + ' pages)', function(){ openView('match', 'Match names and remove them'); }];
+  else if (a.next === 'match') main = ['Match names (' + a.toMatch + ' pages)', function(){ openView('match', 'Match names: ' + a.run, a.run); }];
+  else if (a.next === 'rowan' && isTest(a)) { main = ['Download for Rowan', function(){ rowanZip(a); }]; act.appendChild(el('span', 'wait', 'Then drag the zip into your Rowan chat and say “grade.”')); }
   else if (a.next === 'rowan') act.appendChild(el('span', 'wait', 'Waiting for Rowan. Open your Rowan chat and say “grade.”'));
   else if (a.next === 'review') main = ['Review ' + plural(a.review, 'answer'), review];
   else if (a.next === 'send') main = ['Send ' + plural(a.toSend, 'grade') + ' to Canvas', function(){ send(a); }];
@@ -6476,7 +6823,9 @@ function cardFor(a){
   if (a.checks) extra.push(['Look over ' + a.checks + ' flagged', function(){ seeWork(a); }]);
   if (a.paper) extra.push([(a.key || a.notes) ? 'Answer key and notes ✓' : 'Add answer key and notes', function(){ keyDialog(a); }]);
   if (a.paper && a.next !== 'get') extra.push(['Upload more scans', function(){ uploadScan(a.run); }]);
+  if (a.tests) extra.push(['Class report', function(){ testReport(a); }]);   // version 32
   if (a.tests) extra.push([a.curved ? 'Square root curve ✓' : 'Square root curve', function(){ curveDialog(a); }]);
+  if (a.coded && (a.next !== 'rowan' || !isTest(a))) extra.push([a.toGrade ? 'Download for Rowan (' + a.toGrade + ')' : 'Download for Rowan', function(){ rowanZip(a); }]);
   if (a.canvas && !a.paper && a.next !== 'get') extra.push(['Get late work', function(){ pull(a.canvas); }]);
   if (a.review && a.next !== 'review') extra.push(['Review (' + a.review + ')', review]);
   if ((a.toSend || a.graded) && a.next !== 'send') extra.push([a.toSend ? 'Send to Canvas' : 'Send to Canvas again', function(){ send(a); }]);
@@ -6535,7 +6884,7 @@ function checkUpdate(){
 }
 $('tPull').onclick = function(){ pull(); };
 $('tPaper').onclick = paper;
-$('tPaper').style.display = 'none';   // version 27: paper tests are off
+/* version 32: the Paper test tile is back (version 27 hid it) */
 $('tClean').onclick = function(){ clean(); };
 $('refresh').onclick = refresh;
 $('settingsBtn').onclick = function(){ settings(); };
