@@ -61,6 +61,11 @@
  *  is (the tool fills in the names it could read). The name area is painted
  *  white and the page saved as a flat picture, so the name is really gone.
  *  A test where a name still shows up is held back, NOT sent to Claude.
+ * Version 34 (2026-12-17): points for each question.
+ *  - The answer key window (and the upload window) has a points table: type how many questions, then the
+ *    points each one is worth (all 1 to start; "Set all" fills them at once). The total shows as you type.
+ *    It is saved as "Points - <test>.txt" next to the key, goes in the zip for Rowan, and wins over any
+ *    points written in the key or on the test.
  * Version 33 (2026-12-17): paper tests in fewer steps. Blank first, match later.
  *  - Upload the class scan (a PDF) from the app. Your browser opens it right there, splits it into tests
  *    (you type how many pages each test has), and covers the name area on every test. One screen to check
@@ -288,7 +293,7 @@
  */
 
 const APP = 'Anonymizer';
-const APP_VERSION = 33;
+const APP_VERSION = 34;
 const NAME_BOXES = true;       // Version 28: you box names in Check names; the tool doesn't swap them
 const PAPER_TESTS_OFF = false;  // Version 27 turned paper tests off; version 32 turns them back on (true hides them again)   // Version 17: the app compares this with the newest version from Rowan
 const TAB_ROSTER = 'Roster';
@@ -4880,7 +4885,7 @@ function webStatusFast_() {
       top.filter(x => x.folder).forEach(sub => { under(L3, sub.id).filter(x => !x.folder).forEach(x => files.push(x)); });
       files.forEach(x => { const m = x.name.match(/^(S-\d{4})(-\d+)?\.(pdf|png|jpe?g)$/i); if (m) { codedFiles++; codes[m[1].toUpperCase()] = true; } });
       if (!keyFile) keyFile = top.filter(x => !x.folder && /answer key/i.test(x.name))[0] || null;
-      if (!notesFile) notesFile = top.filter(x => !x.folder && /^grading notes/i.test(x.name))[0] || null;   // version 23
+      if (!notesFile) notesFile = top.filter(x => !x.folder && /^(grading notes|points - )/i.test(x.name))[0] || null;   // version 23 (34: or points)
     });
     const heldList = [];
     (doneRuns[run] || []).forEach(fo => under(L2, fo.id).filter(x => x.folder && x.name === HELD_FOLDER).forEach(h => {
@@ -5282,6 +5287,41 @@ function webSaveNotes(run, text) {
   return { ok: true, text: 'Notes saved. Rowan reads them before grading, and they win over the key.' };
 }
 
+/* Version 34: points for each question, saved as "Points - <test>.txt" (one line per question: "Q3 2"). */
+const POINTS_PREFIX = 'Points - ';
+function pointsFrom_(text) {
+  const out = [];
+  String(text || '').split(/\r?\n/).forEach(line => {
+    const m = line.match(/^\s*Q(\d+)\s+([0-9]+(?:\.[0-9]+)?)\s*$/i);
+    if (m && Number(m[1]) >= 1 && Number(m[1]) <= 200) out[Number(m[1]) - 1] = Number(m[2]);
+  });
+  for (let i = 0; i < out.length; i++) if (out[i] === undefined) out[i] = 1;
+  return out;
+}
+/** The test's points table: [points for Q1, Q2, ...] ([] = none saved). Through rpc. */
+function webGetPoints(run) {
+  const fo = readyFolderFor_(String(run || '').trim());
+  const f = filesMatching_(fo, /^points - /i)[0];
+  return { ok: true, points: f ? pointsFrom_(f.getBlob().getDataAsString('UTF-8')) : [] };
+}
+/** Saves (or, with an empty list, removes) the points table. Through rpc. */
+function webSavePoints(run, list) {
+  run = String(run || '').trim();
+  if (!run) return { ok: false, error: 'Which test are these points for?' };
+  const pts = (list || []).map(Number);
+  if (pts.length > 200) return { ok: false, error: 'That is more than 200 questions. Check the number of questions.' };
+  if (pts.some(x => !(x >= 0) || x > 1000)) return { ok: false, error: 'Each question needs points from 0 to 1000.' };
+  const fo = readyFolderFor_(run);
+  filesMatching_(fo, /^points - /i).forEach(fl => fl.setTrashed(true));
+  if (!pts.length) { log_(run, '-', 'Points removed', 'In the app.'); return { ok: true, text: 'Points removed.' }; }
+  const total = pts.reduce((a, b) => a + b, 0);
+  const text = 'Points for each question, set by the teacher in the app. These win over points in the key or on the test.\n' +
+    'Questions: ' + pts.length + '. Total: ' + total + '.\n\n' + pts.map((x, i) => 'Q' + (i + 1) + ' ' + x).join('\n') + '\n';
+  fo.createFile(Utilities.newBlob(text, 'text/plain', POINTS_PREFIX + run.replace(/[\/\\]/g, '-') + '.txt'));
+  log_(run, '-', 'Points saved', pts.length + ' questions, ' + total + ' points.');
+  return { ok: true, text: 'Points saved: ' + pts.length + ' questions, ' + total + ' points in all.', total: total };
+}
+
 /** Saves typed answers as the test's answer key (replacing any earlier key). */
 function webSaveKeyText(run, text) {
   run = String(run || '').trim();
@@ -5376,7 +5416,7 @@ function webRowanFiles(run) {
   if (all) pick = coded;
   if (!pick.length) return { ok: false, error: 'There are no coded files for "' + run + '" in "2 Ready for Claude".' };
   const files = pick.map(x => ({ id: x.id, name: x.name, folder: x.added || '', mime: x.mime, size: x.size }));
-  const teacher = filesMatching_(readyFo, /^(answer key|grading notes|blank test)/i)
+  const teacher = filesMatching_(readyFo, /^(answer key|grading notes|blank test|points - )/i)   // version 34: points
     .map(fl => ({ id: fl.getId(), name: fl.getName(), folder: '', mime: fl.getMimeType(), size: fl.getSize(), teacher: true }));
   const codes = {};
   pick.forEach(x => { codes[x.code] = true; });
@@ -6608,6 +6648,10 @@ const WEB_HOME_HTML = `<!doctype html>
   .modal[hidden]{display:none}
   .dialog{background:#fff;border-radius:14px;width:560px;max-width:100%;max-height:90vh;overflow:auto;padding:22px 24px;box-shadow:0 18px 50px rgba(15,23,42,.28)}
   .dialog.wide{width:860px}
+  .pgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(92px,1fr));gap:6px;margin-top:8px}
+  .pcell{display:flex!important;align-items:center;gap:6px;margin:0!important;font-weight:600;font-size:13px}
+  .dialog .pcell input{width:58px;padding:5px 6px}
+  .ptot{margin-left:auto}
   .qrow{display:grid;grid-template-columns:1fr 290px;gap:14px;align-items:center;padding:10px 0;border-top:1px solid var(--line)}
   .qpic img{width:100%;display:block;border:1px solid var(--line);background:var(--soft);min-height:36px}
   .qpic span{color:var(--muted);font-size:13px}
@@ -6870,10 +6914,61 @@ function uploadFile(kind, run, file, progress){
 }
 function bar(d){ var b = el('div'); b.style.cssText = 'height:10px;background:var(--soft);border-radius:5px;overflow:hidden;margin:10px 0'; var i = el('i'); i.style.cssText = 'display:block;height:100%;width:0;background:var(--green);transition:width .2s'; b.appendChild(i); d.appendChild(b); return i; }
 
+/* Version 34: the points table. Type how many questions, then what each is worth. Saved as "Points - <test>.txt". */
+function pointsFields(d, run){
+  d.appendChild(el('label', '', 'Points for each question (optional: without it, Rowan uses the points on the key or the test, else 1 each)'));
+  var top = el('div'); top.style.cssText = 'display:flex;gap:8px;align-items:center;flex-wrap:wrap';
+  var nq = el('input'); nq.type = 'number'; nq.min = '0'; nq.max = '200'; nq.placeholder = '0'; nq.style.width = '80px'; nq.setAttribute('aria-label', 'How many questions');
+  var all = el('input'); all.type = 'number'; all.min = '0'; all.step = '0.5'; all.value = '1'; all.style.width = '70px'; all.setAttribute('aria-label', 'Points for every question');
+  var setAll = el('button', '', 'Set all'); setAll.type = 'button';
+  var tot = el('b', 'ptot');
+  top.appendChild(el('span', '', 'Questions:')); top.appendChild(nq);
+  top.appendChild(el('span', '', 'Set every question to')); top.appendChild(all); top.appendChild(setAll); top.appendChild(tot);
+  d.appendChild(top);
+  var grid = el('div', 'pgrid'); d.appendChild(grid);
+  var vals = [], loaded = '';
+  function draw(){
+    var n = Math.max(0, Math.min(200, parseInt(nq.value, 10) || 0));
+    while (vals.length < n) vals.push(1);
+    vals.length = n;
+    grid.innerHTML = '';
+    vals.forEach(function(v, i){
+      var c = el('label', 'pcell'); c.appendChild(el('span', '', 'Q' + (i + 1)));
+      var x = el('input'); x.type = 'number'; x.min = '0'; x.step = '0.5'; x.value = String(v); x.setAttribute('aria-label', 'Points for question ' + (i + 1));
+      x.oninput = function(){ vals[i] = x.value === '' ? NaN : Number(x.value); total(); };
+      c.appendChild(x); grid.appendChild(c);
+    });
+    total();
+  }
+  function total(){
+    if (!vals.length) { tot.textContent = ''; return; }
+    var bad = vals.some(function(v){ return !(v >= 0); });
+    tot.textContent = bad ? 'Fill in every box' : '= ' + vals.reduce(function(a, b){ return a + b; }, 0) + ' points in all';
+    tot.style.color = bad ? 'var(--red)' : '';
+  }
+  nq.oninput = draw;
+  setAll.onclick = function(){ var v = Number(all.value); if (!(v >= 0)) return; vals = vals.map(function(){ return v; }); draw(); };
+  rpc('webGetPoints', [run]).then(function(r){
+    if (!r || !r.points || !r.points.length || nq.value) return;
+    vals = r.points.slice(); nq.value = String(vals.length); loaded = JSON.stringify(vals); draw();
+  }).catch(function(){});
+  return {
+    /* saves the table if it changed; returns a few words for the summary, or '' */
+    save: function(onStep){
+      var now = JSON.stringify(vals);
+      if (now === loaded || (!vals.length && !loaded)) return Promise.resolve('');
+      if (vals.some(function(v){ return !(v >= 0); })) return Promise.reject(new Error('Fill in the points for every question (0 is fine).'));
+      onStep && onStep('Saving the points...');
+      return rpc('webSavePoints', [run, vals]).then(function(r){ if (!r || !r.ok) throw new Error((r && r.error) || 'Points not saved.'); loaded = now; return vals.length ? 'points saved (' + r.total + ' in all)' : 'points removed'; });
+    }
+  };
+}
+
 /* Upload the class scan (and, if you like, the answer key) for a paper test */
 /* Version 23: notes for Rowan and a blank copy of the test, used by both windows */
 var NL = String.fromCharCode(10);
 function notesFields(d, run){
+  var pf = pointsFields(d, run);   /* version 34 */
   d.appendChild(el('label', '', 'Blank test (optional): helps Rowan see how many parts each question has'));
   var bf = el('input'); bf.type = 'file'; bf.accept = '.pdf,.doc,.docx,image/*'; d.appendChild(bf);
   var saved = el('p', ''); saved.style.cssText = 'margin:4px 0 0;color:var(--muted);font-size:13px'; d.appendChild(saved);
@@ -6893,6 +6988,7 @@ function notesFields(d, run){
     save: function(onStep){
       var done = [], chain = Promise.resolve();
       if (bf.files[0]) chain = chain.then(function(){ onStep && onStep('Uploading the blank test...'); return uploadFile('blank', run, bf.files[0], function(){}).then(function(){ done.push('blank test saved'); }); });
+      chain = chain.then(function(){ return pf.save(onStep).then(function(t){ if (t) done.push(t); }); });
       if (nt.value.trim() !== loaded.trim()) chain = chain.then(function(){ onStep && onStep('Saving your notes...'); return call('rpc', 'webSaveNotes', [run, nt.value]).then(function(r){ if (!r || !r.ok) throw new Error((r && r.error) || 'Notes not saved.'); done.push(nt.value.trim() ? 'notes saved' : 'notes removed'); }); });
       return chain.then(function(){ return done; });
     }
@@ -7054,7 +7150,7 @@ function keyDialog(a){
     var p = el('p'); p.appendChild(document.createTextNode('Saved: ')); var l = el('a', '', a.key.name); l.href = a.key.url; l.target = '_blank'; p.appendChild(l); d.appendChild(p);
     d.appendChild(el('p', '', 'Adding a new one below replaces it.')).style.color = 'var(--muted)';
   } else {
-    d.appendChild(el('p', '', 'No key yet. Without one, Rowan writes a key from the test and shows it to you to check. Put the points next to each answer if they are not all 1 point.'));
+    d.appendChild(el('p', '', 'No key yet. Without one, Rowan writes a key from the test and shows it to you to check. Set the points for each question in the table below.'));
   }
   d.appendChild(el('label', '', 'Upload a file (PDF, Word, Google Doc saved as PDF, or a photo)'));
   var kf = el('input'); kf.type = 'file'; kf.accept = '.pdf,.doc,.docx,.txt,image/*'; d.appendChild(kf);
@@ -7072,7 +7168,7 @@ function keyDialog(a){
     else if (kt.value.trim()) chain = chain.then(function(){ return call('webSaveKeyText', a.run, kt.value).then(function(r){ if (!r || !r.ok) throw new Error((r && r.error) || 'Key not saved.'); done.push('answer key saved'); }); });
     chain.then(function(){ return nf.save(function(t){ err.textContent = t; }); }).then(function(more){
       done = done.concat(more || []);
-      if (!done.length) { err.style.color = ''; err.textContent = 'Nothing changed. Pick a file, type the answers, or write notes first.'; return; }
+      if (!done.length) { err.style.color = ''; err.textContent = 'Nothing changed. Pick a file, type the answers, set points, or write notes first.'; return; }
       var t = done.join(', '); showResult('Answer key and notes', { ok: true, text: t.charAt(0).toUpperCase() + t.slice(1) + ' for "' + a.run + '". Rowan reads all of it when you say "grade."' });
     }).catch(function(e){ err.style.color = ''; err.textContent = errText(e); });
   } });

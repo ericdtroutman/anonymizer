@@ -1,7 +1,7 @@
 {
-  "version": 33,
+  "version": 34,
   "date": "2026-12-17",
-  "notes": "Paper tests in fewer steps: upload the scan and your browser covers the names on every test right away, so Rowan can grade while you match names (one window, any time before you send).",
+  "notes": "Points for each question: type them in the answer key window (or when you upload the scan). Rowan uses them for every test.",
   "scopes": [
     "https://www.googleapis.com/auth/spreadsheets",
     "https://www.googleapis.com/auth/drive",
