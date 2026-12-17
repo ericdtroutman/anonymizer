@@ -61,6 +61,11 @@
  *  is (the tool fills in the names it could read). The name area is painted
  *  white and the page saved as a flat picture, so the name is really gone.
  *  A test where a name still shows up is held back, NOT sent to Claude.
+ * Version 35 (2026-12-17): set up a test before you scan.
+ *  - A "Set up a test" button on the home page: pick the test from Canvas, then add the answer key, a blank
+ *    copy of the test, the points for each question and your notes. The test gets its card right away, with
+ *    "Upload the class scan" ready for when the tests are scanned. Change any of it later from the card.
+ *  - The home page's "Paper test or quiz" button is now called "Upload a class scan".
  * Version 34 (2026-12-17): points for each question.
  *  - The answer key window (and the upload window) has a points table: type how many questions, then the
  *    points each one is worth (all 1 to start; "Set all" fills them at once). The total shows as you type.
@@ -293,7 +298,7 @@
  */
 
 const APP = 'Anonymizer';
-const APP_VERSION = 34;
+const APP_VERSION = 35;
 const NAME_BOXES = true;       // Version 28: you box names in Check names; the tool doesn't swap them
 const PAPER_TESTS_OFF = false;  // Version 27 turned paper tests off; version 32 turns them back on (true hides them again)   // Version 17: the app compares this with the newest version from Rowan
 const TAB_ROSTER = 'Roster';
@@ -5137,7 +5142,10 @@ function webScanFolder(value) {
     value = String(value || '').trim();
     const run = (/^(saved|canvas):/.test(value) || /courses\/\d+\/assignments\/\d+/.test(value)) ? resolveCanvasAssignment_(value).name : resolveAssignmentName_(value);
     if (!run) throw new Error('Choose a test from the list, or type a name.');
-    return Object.assign({ ok: true, run: run }, scanFolderMessage_(run));
+    // Version 35: say whether a key is already saved, for Set up a test
+    let key = null;
+    try { const k = keyFiles_(readyFolderFor_(run))[0]; if (k) key = { name: k.getName(), url: k.getUrl() }; } catch (e) { key = null; }
+    return Object.assign({ ok: true, run: run, key: key }, scanFolderMessage_(run));
   }
   catch (e) { return { ok: false, error: e.message }; }
 }
@@ -6721,7 +6729,8 @@ const WEB_HOME_HTML = `<!doctype html>
     <div class="starts">
       <button id="tPull" type="button">Get projects from Canvas</button>
       <button id="tClean" type="button" title="Turns new work in the Inbox into coded files for you to check for names. Auto-run does this every 10 minutes.">Get files ready</button>
-      <button id="tPaper" type="button">Paper test or quiz</button>
+      <button id="tSetup" type="button" title="Add a test's answer key, blank copy, points and notes before you scan anything.">Set up a test</button>
+      <button id="tPaper" type="button">Upload a class scan</button>
     </div>
   </section>
   <section aria-labelledby="listH">
@@ -6830,9 +6839,16 @@ function pull(value){
   pickAssignment('Get projects from Canvas', 'Which assignment do you want to pull?', 'Pull submissions', true, go);
 }
 function paper(){
-  pickAssignment('Paper test or quiz', 'Which test or quiz? Pick it from Canvas so the grades can go back to the right assignment.', 'Next', true, function(v){
-    busy('Paper test or quiz');
-    call('webScanFolder', v).then(function(r){ if (r && r.ok) uploadScan(r.run); else showResult('Paper test or quiz', r); }).catch(fail('Paper test or quiz'));
+  pickAssignment('Upload a class scan', 'Which test or quiz? Pick it from Canvas so the grades can go back to the right assignment.', 'Next', true, function(v){
+    busy('Upload a class scan');
+    call('webScanFolder', v).then(function(r){ if (r && r.ok) uploadScan(r.run); else showResult('Upload a class scan', r); }).catch(fail('Upload a class scan'));
+  });
+}
+/* Version 35: set a test up before anything is scanned: key, blank test, points, notes */
+function setupTest(){
+  pickAssignment('Set up a test', 'Which test or quiz? Pick it from Canvas so the grades can go back to the right assignment.', 'Next', true, function(v){
+    busy('Set up a test');
+    call('webScanFolder', v).then(function(r){ if (r && r.ok) keyDialog({ run: r.run, key: r.key || null }, true); else showResult('Set up a test', r); }).catch(fail('Set up a test'));
   });
 }
 function clean(looseRun, rounds, after){
@@ -7003,7 +7019,7 @@ function uploadScan(run){
   var d = openDialog('Paper test: ' + run);
   d.appendChild(el('p', '', 'Pick the scan of the whole class (one PDF is best). Your browser covers the names before anything is saved to Drive.'));
   var f = el('input'); f.type = 'file'; f.multiple = true; f.accept = '.pdf,image/*'; d.appendChild(f);
-  d.appendChild(el('label', '', 'Answer key (optional, you can add it later)'));
+  d.appendChild(el('label', '', 'Answer key (optional: skip it if you already added one when you set up the test)'));
   var kf = el('input'); kf.type = 'file'; kf.accept = '.pdf,.doc,.docx,.txt,image/*'; d.appendChild(kf);
   d.appendChild(el('p', '', 'or type it:')).style.cssText = 'margin:8px 0 4px;color:var(--muted)';
   var kt = el('textarea'); kt.rows = 4; kt.placeholder = '1 B\\n2 C\\n3 The Moon’s gravity pulls the ocean (2 points)'; d.appendChild(kt);
@@ -7144,8 +7160,9 @@ function runCurve(a, on){
   busy('Square root curve', on ? 'Curving...' : 'Putting the raw scores back...');
   call('rpc', 'webCurveTest', [a.run, on]).then(function(r){ showResult('Square root curve', r); }).catch(fail('Square root curve'));
 }
-function keyDialog(a){
-  var d = openDialog('Answer key and notes: ' + a.run);
+function keyDialog(a, setup){
+  var d = openDialog((setup ? 'Set up the test: ' : 'Answer key and notes: ') + a.run);
+  if (setup) d.appendChild(el('p', '', 'Add what you have now: the answer key, a blank copy of the test, the points for each question and your notes. All of it is optional and you can change it later from the test’s card. After you scan the class, click Upload the class scan on the card.'));
   if (a.key) {
     var p = el('p'); p.appendChild(document.createTextNode('Saved: ')); var l = el('a', '', a.key.name); l.href = a.key.url; l.target = '_blank'; p.appendChild(l); d.appendChild(p);
     d.appendChild(el('p', '', 'Adding a new one below replaces it.')).style.color = 'var(--muted)';
@@ -7159,15 +7176,19 @@ function keyDialog(a){
   d.appendChild(el('hr'));
   var nf = notesFields(d, a.run);
   var err = el('div', 'err'); d.appendChild(err);
-  var list = [{ label: 'Cancel', fn: closeDialog }];
+  var list = [{ label: 'Cancel', fn: function(){ closeDialog(); if (setup) refresh(); } }];
   if (a.key) list.unshift({ label: 'Remove key', cls: 'danger', fn: function(){ call('webRemoveKey', a.run).then(function(r){ showResult('Answer key', r); }).catch(fail('Answer key')); } });
-  list.push({ label: 'Save', cls: 'go', fn: function(){
+  list.push({ label: setup ? 'Save the test' : 'Save', cls: 'go', fn: function(){
     err.style.color = 'var(--muted)';
     var done = [], chain = Promise.resolve();
     if (kf.files[0]) chain = chain.then(function(){ err.textContent = 'Uploading the key...'; return uploadFile('key', a.run, kf.files[0], function(){}).then(function(){ done.push('answer key saved'); }); });
     else if (kt.value.trim()) chain = chain.then(function(){ return call('webSaveKeyText', a.run, kt.value).then(function(r){ if (!r || !r.ok) throw new Error((r && r.error) || 'Key not saved.'); done.push('answer key saved'); }); });
     chain.then(function(){ return nf.save(function(t){ err.textContent = t; }); }).then(function(more){
       done = done.concat(more || []);
+      if (setup) {
+        var said = done.length ? done.join(', ') : 'nothing added yet';
+        return showResult('Set up a test', { ok: true, text: '"' + a.run + '" is set up (' + said + '). It has its own card now.' + NL + NL + 'Next: after you scan the class, click Upload the class scan on that card.' });
+      }
       if (!done.length) { err.style.color = ''; err.textContent = 'Nothing changed. Pick a file, type the answers, set points, or write notes first.'; return; }
       var t = done.join(', '); showResult('Answer key and notes', { ok: true, text: t.charAt(0).toUpperCase() + t.slice(1) + ' for "' + a.run + '". Rowan reads all of it when you say "grade."' });
     }).catch(function(e){ err.style.color = ''; err.textContent = errText(e); });
@@ -7674,6 +7695,7 @@ function checkUpdate(){
 }
 $('tPull').onclick = function(){ pull(); };
 $('tPaper').onclick = paper;
+$('tSetup').onclick = setupTest;   /* version 35 */
 /* version 32: the Paper test tile is back (version 27 hid it) */
 $('tClean').onclick = function(){ clean(); };
 $('refresh').onclick = refresh;
