@@ -61,6 +61,8 @@
  *  is (the tool fills in the names it could read). The name area is painted
  *  white and the page saved as a flat picture, so the name is really gone.
  *  A test where a name still shows up is held back, NOT sent to Claude.
+ * Version 38 (2026-12-17): after Set up a test, the home page refreshes right away, so the new test's card
+ *  shows even if you close the "is set up" box without clicking OK.
  * Version 37 (2026-12-17): the PDF report also breaks down by class.
  *  - When one scan holds tests from more than one class (sections of the same Canvas course), the report
  *    shows both classes together first, then a short page for each class: score summary, results by
@@ -310,7 +312,7 @@
  */
 
 const APP = 'Anonymizer';
-const APP_VERSION = 37;
+const APP_VERSION = 38;
 const NAME_BOXES = true;       // Version 28: you box names in Check names; the tool doesn't swap them
 const PAPER_TESTS_OFF = false;  // Version 27 turned paper tests off; version 32 turns them back on (true hides them again)   // Version 17: the app compares this with the newest version from Rowan
 const TAB_ROSTER = 'Roster';
@@ -7570,6 +7572,7 @@ function keyDialog(a, setup){
     chain.then(function(){ return nf.save(function(t){ err.textContent = t; }); }).then(function(more){
       done = done.concat(more || []);
       if (setup) {
+        refresh();   /* version 38: show the new card even if this box is closed another way */
         var said = done.length ? done.join(', ') : 'nothing added yet';
         return showResult('Set up a test', { ok: true, text: '"' + a.run + '" is set up (' + said + '). It has its own card now.' + NL + NL + 'Next: after you scan the class, click Upload the class scan on that card.' });
       }

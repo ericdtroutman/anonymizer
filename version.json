@@ -1,7 +1,7 @@
 {
-  "version": 37,
+  "version": 38,
   "date": "2026-12-17",
-  "notes": "The PDF report shows all your classes together, then a page for each class (from your Canvas sections).",
+  "notes": "Small fix: a test you set up shows its card right away.",
   "scopes": [
     "https://www.googleapis.com/auth/spreadsheets",
     "https://www.googleapis.com/auth/drive",
