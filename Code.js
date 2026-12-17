@@ -61,6 +61,11 @@
  *  is (the tool fills in the names it could read). The name area is painted
  *  white and the page saved as a flat picture, so the name is really gone.
  *  A test where a name still shows up is held back, NOT sent to Claude.
+ * Version 37 (2026-12-17): the PDF report also breaks down by class.
+ *  - When one scan holds tests from more than one class (sections of the same Canvas course), the report
+ *    shows both classes together first, then a short page for each class: score summary, results by
+ *    standard and what to reteach. Which class a test belongs to comes from Canvas, once the test is matched
+ *    to a student. Still class totals only: no names, no codes.
  * Version 36 (2026-12-17): a test report by standard, as a PDF.
  *  - Each question can carry its NYS science standard (HS-ESS1-4 and so on). Rowan tags them while grading;
  *    you can type or change any of them in the points table (Answer key and notes). Yours always win.
@@ -305,7 +310,7 @@
  */
 
 const APP = 'Anonymizer';
-const APP_VERSION = 36;
+const APP_VERSION = 37;
 const NAME_BOXES = true;       // Version 28: you box names in Check names; the tool doesn't swap them
 const PAPER_TESTS_OFF = false;  // Version 27 turned paper tests off; version 32 turns them back on (true hides them again)   // Version 17: the app compares this with the newest version from Rowan
 const TAB_ROSTER = 'Roster';
@@ -5458,7 +5463,7 @@ function breakdownParts_(text) {
  * Rowan's short note of each wrong answer on the Marks tab) and the Key tab (names, shown only to you). Through rpc.
  * Points follow your Review choices and mark changes, since those update the breakdown.
  */
-function webTestReport(run) {
+function webTestReport(run, only) {   // version 37: only = { code: true } to count just those tests (one class)
   run = String(run || '').trim();
   const book = claudeGradesBook_();
   const gs = claudeGradesSheet_();
@@ -5473,6 +5478,7 @@ function webTestReport(run) {
     const code = String(r[1]).trim().toUpperCase();
     const score = num_(r[2]);
     if (!code || score === null) return;
+    if (only && !only[code]) return;
     const curved = String(r[6] || '').trim() === CURVE_LABEL;
     const raw = curved && num_(r[5]) !== null ? num_(r[5]) : score;
     const parts = breakdownParts_(r[4]);
@@ -5615,8 +5621,8 @@ function stdFor_(stds, key) {
 }
 
 /** Everything the report needs, class totals only. */
-function reportData_(run) {
-  const r = webTestReport(run);
+function reportData_(run, only) {
+  const r = webTestReport(run, only);
   if (!r.ok) return r;
   const stds = testStandards_(run);
   const by = {};
@@ -5661,10 +5667,53 @@ function pdfSafe_(s) {
 }
 
 /** The report as a PDF (base64). Class totals only. Through rpc. */
+/**
+ * Version 37: which class (Canvas section) each graded test belongs to. Canvas IDs stay in your account; only
+ * section names and counts reach the report. Returns { groups: [{ name, codes: { 'S-1234': true } }], unknown }.
+ */
+function sectionGroups_(run) {
+  const course = courseIdFor_(run);
+  if (!course) return { groups: [], unknown: 0 };
+  const cache = CacheService.getScriptCache(), ck = 'SECTIONS::' + course;
+  let sec = null;
+  try { sec = JSON.parse(cache.get(ck) || 'null'); } catch (e) { sec = null; }
+  if (!sec) {
+    const names = {};
+    canvasGetAll_('/api/v1/courses/' + course + '/sections').forEach(x => { names[String(x.id)] = String(x.name || ('Section ' + x.id)); });
+    const of = {};
+    canvasGetAll_('/api/v1/courses/' + course + '/enrollments?type[]=StudentEnrollment').forEach(e => { if (e && e.user_id && !of[String(e.user_id)]) of[String(e.user_id)] = String(e.course_section_id); });
+    sec = { names: names, of: of };
+    try { cache.put(ck, JSON.stringify(sec), 600); } catch (e) { /* too big to keep */ }
+  }
+  const gs = claudeGradesSheet_();
+  const graded = {};
+  if (gs) gs.getDataRange().getValues().slice(1).forEach(r => { if (String(r[0]).trim() === run && num_(r[2]) !== null) graded[String(r[1]).trim().toUpperCase()] = true; });
+  const groups = {};
+  let unknown = 0;
+  const seen = {};
+  ss_().getSheetByName(TAB_KEY).getDataRange().getValues().slice(1).forEach(r => {
+    const code = String(r[1]).trim().toUpperCase();
+    if (String(r[0]) !== run || !graded[code] || seen[code]) return;
+    seen[code] = true;
+    const sid = sec.of[String(r[3])];
+    if (!String(r[3]) || !sid) { unknown++; return; }
+    const name = sec.names[sid] || ('Section ' + sid);
+    (groups[name] = groups[name] || {})[code] = true;
+  });
+  return { groups: Object.keys(groups).sort((a, b) => a.localeCompare(b, undefined, { numeric: true })).map(n => ({ name: n, codes: groups[n] })), unknown: unknown };
+}
+
 async function webTestReportPdf(run) {
   run = String(run || '').trim();
   const d = reportData_(run);
   if (!d.ok) return d;
+  // version 37: a page per class when the test has more than one
+  let parts = [], unknown = 0;
+  try {
+    const g = sectionGroups_(run);
+    if (g.groups.length > 1) { parts = g.groups.map(x => ({ name: x.name, d: reportData_(run, x.codes) })).filter(x => x.d.ok); unknown = g.unknown; }
+  } catch (e) { parts = []; }
+  d.parts = parts; d.unknown = unknown;
   const L = loadPdfLib_();
   const bytes = await buildReportPdf_(L, d, Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'MMMM d, yyyy'));
   log_(run, '-', 'Report made', 'PDF, class totals only.');
@@ -5704,12 +5753,16 @@ async function buildReportPdf_(L, d, today) {
 
   newPage();
   text(d.run, M, 20, B); y -= 22;
-  text('Class report  |  ' + today + '  |  ' + d.n + ' test' + (d.n === 1 ? '' : 's') + ' graded' + (d.total ? '  |  out of ' + d.total + ' points' : ''), M, 10, F, C.muted); y -= 16;
+  const parts = d.parts || [];
+  text((parts.length ? 'All classes together' : 'Class report') + '  |  ' + today + '  |  ' + d.n + ' test' + (d.n === 1 ? '' : 's') + ' graded' + (d.total ? '  |  out of ' + d.total + ' points' : ''), M, 10, F, C.muted); y -= 16;
   const notes = [];
+  if (parts.length) notes.push('Each class has its own page after this one (' + parts.map(x => x.name).join(', ') + ').' +
+    (d.unknown ? ' ' + d.unknown + ' graded test' + (d.unknown === 1 ? ' is' : 's are') + ' not matched to a student yet, so ' + (d.unknown === 1 ? 'it is' : 'they are') + ' only counted here.' : ''));
   if (d.curved) notes.push('Scores are before the square root curve.');
   if (d.waiting) notes.push(d.waiting + ' answer' + (d.waiting === 1 ? ' is' : 's are') + ' still waiting in Review; Rowan\'s suggested points are counted for now.');
   if (notes.length) para(notes.join(' '), 9.5, C.muted);
 
+  const part = (d, full) => {   // version 37: drawn once for everyone, then once per class
   // ---- score summary ----
   heading('Score summary');
   const tiles = [['Average', pc(d.average)], ['Middle', pc(d.median)], ['High', pc(d.high)], ['Low', pc(d.low)]];
@@ -5781,6 +5834,7 @@ async function buildReportPdf_(L, d, today) {
     (q.wrong.length ? ' Most common wrong answer: "' + q.wrong[0].answer + '" (' + q.wrong[0].count + ').' : ''), 10));
 
   // ---- question analysis ----
+  if (!full) return;
   heading('Question by question');
   if (!d.questions.length) para('Rowan\'s grades for this test have no question-by-question breakdown.', 10, C.muted);
   else {
@@ -5807,6 +5861,14 @@ async function buildReportPdf_(L, d, today) {
     });
     if (!d.answers) para('Rowan didn\'t note wrong answers for this test, so that column is empty.', 9, C.muted);
   }
+  };
+  part(d, true);
+  parts.forEach(x => {
+    newPage();
+    text(x.name, M, 18, B); y -= 20;
+    text(d.run + '  |  ' + x.d.n + ' test' + (x.d.n === 1 ? '' : 's') + ' graded', M, 10, F, C.muted); y -= 10;
+    part(x.d, false);
+  });
 
   pages.forEach((p, i) => {
     p.drawText(pdfSafe_('Class totals only: no student names or codes. Meeting = 65%, mastery = 85% (the NYS Regents cut points).'), { x: M, y: 26, size: 7.5, font: F, color: C.muted });

@@ -1,7 +1,7 @@
 {
-  "version": 36,
+  "version": 37,
   "date": "2026-12-17",
-  "notes": "Test report by standard: Class report > Download PDF report. Score summary, results by NYS standard, what to reteach, and every question. Class totals only.",
+  "notes": "The PDF report shows all your classes together, then a page for each class (from your Canvas sections).",
   "scopes": [
     "https://www.googleapis.com/auth/spreadsheets",
     "https://www.googleapis.com/auth/drive",
