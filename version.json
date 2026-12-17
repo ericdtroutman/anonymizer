@@ -1,7 +1,7 @@
 {
-  "version": 32,
-  "date": "2026-12-09",
-  "notes": "Paper tests are back, with less work: Download for Rowan makes the zip for you, Match names skips the steps that don't need you and remembers your name line, and a Class report shows what to reteach.",
+  "version": 33,
+  "date": "2026-12-17",
+  "notes": "Paper tests in fewer steps: upload the scan and your browser covers the names on every test right away, so Rowan can grade while you match names (one window, any time before you send).",
   "scopes": [
     "https://www.googleapis.com/auth/spreadsheets",
     "https://www.googleapis.com/auth/drive",

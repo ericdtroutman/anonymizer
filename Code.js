@@ -61,6 +61,16 @@
  *  is (the tool fills in the names it could read). The name area is painted
  *  white and the page saved as a flat picture, so the name is really gone.
  *  A test where a name still shows up is held back, NOT sent to Claude.
+ * Version 33 (2026-12-17): paper tests in fewer steps. Blank first, match later.
+ *  - Upload the class scan (a PDF) from the app. Your browser opens it right there, splits it into tests
+ *    (you type how many pages each test has), and covers the name area on every test. One screen to check
+ *    the split and the name line, then one click. The scan with names is never saved to Drive.
+ *  - Every test gets a code at once and goes to "2 Ready for Claude", so Rowan can grade right away.
+ *  - Match names any time before you send grades: one window shows the name strip from each test (only in
+ *    your school account) with the tool's guesses filled in. Each grade stays with its test.
+ *  - Send to Canvas warns you if a graded test is not matched to a student yet.
+ *  - Phone pictures, or a scan that doesn't split evenly, still go the step-by-step way.
+ *  - Fixed: the card's status chip (Needs you, Waiting for Rowan...) was not showing.
  * Version 32 (2026-12-09): paper tests are back, with less work for you.
  *  - Download for Rowan: one button on a test's card makes a zip of the coded tests (plus the answer key,
  *    notes and blank test) in your browser and saves it to your computer. Drag it into your Rowan chat and say
@@ -278,7 +288,7 @@
  */
 
 const APP = 'Anonymizer';
-const APP_VERSION = 32;
+const APP_VERSION = 33;
 const NAME_BOXES = true;       // Version 28: you box names in Check names; the tool doesn't swap them
 const PAPER_TESTS_OFF = false;  // Version 27 turned paper tests off; version 32 turns them back on (true hides them again)   // Version 17: the app compares this with the newest version from Rowan
 const TAB_ROSTER = 'Roster';
@@ -1392,6 +1402,8 @@ function cleanupScanRuns_(f, plan) {
   const runs = {};
   plan.getDataRange().getValues().slice(1).forEach(x => { if (x[0]) runs[String(x[0])] = true; });
   Object.keys(runs).forEach(run => {
+    const saving = Number(props.getProperty('QUICK::' + run)) || 0;   // version 33: the Cover the names window is still saving this test
+    if (saving && Date.now() - saving < QUICK_BUSY_MS) return;
     const left = unplannedPages_(run).length;
     const waiting = plan.getDataRange().getValues().slice(1).some(x => String(x[0]) === run && (x[6] === 'Ready to save' || x[6] === 'Saving'));
     if (left || waiting) return;
@@ -1412,16 +1424,554 @@ function matchHtml_(run) {
 function matchArea_() {
   try {
     const a = JSON.parse(PropertiesService.getDocumentProperties().getProperty('MATCH_AREA') || 'null');
-    return a && Number(a.strip) > 0.01 && Number(a.strip) < 0.7 ? { strip: Number(a.strip), blankAll: !!a.blankAll } : null;
+    return a && Number(a.strip) > 0.01 && Number(a.strip) < 0.7 ? { strip: Number(a.strip), blankAll: !!a.blankAll, per: Math.max(0, Math.floor(Number(a.per) || 0)) } : null;
   } catch (e) { return null; }
 }
 /** Saves where the name line was (a fraction of the page from the top). Through rpc. */
-function matchRemember(strip, blankAll) {
+function matchRemember(strip, blankAll, per) {
   const s = Number(strip);
   if (!(s > 0.01 && s < 0.7)) return { ok: false };
-  PropertiesService.getDocumentProperties().setProperty('MATCH_AREA', JSON.stringify({ strip: Math.round(s * 1000) / 1000, blankAll: !!blankAll }));
+  const old = matchArea_();   // version 33: also pages per test (the Match window doesn't send it, so the last one is kept)
+  const k = Math.floor(Number(per) || 0) > 0 ? Math.floor(Number(per)) : (old ? old.per : 0);
+  PropertiesService.getDocumentProperties().setProperty('MATCH_AREA', JSON.stringify({ strip: Math.round(s * 1000) / 1000, blankAll: !!blankAll, per: k }));
   return { ok: true };
 }
+
+
+/* ===================== QUICK PAPER TESTS (version 33) ===================== */
+/*
+ * Blank first, match later.
+ *  1. Upload the class scan from the app. Your browser opens it right there, splits it into tests (every test
+ *     the same number of pages), paints the name area white on each test and turns every page into a flat
+ *     picture. The scan with names is never saved to Drive.
+ *  2. Each test gets its own code at once and goes to "2 Ready for Claude" (after Google reads each page again
+ *     to make sure no name is left), so Rowan can grade right away.
+ *  3. The strip with the name is saved only in your private folder
+ *     "3 Processed originals/<test>/Names to match (has names)". Match names shows those strips, with the
+ *     tool's guesses filled in, any time before you send grades to Canvas. The test keeps its code, so its
+ *     grade, Review items and marks stay with it.
+ */
+const NAMES_FOLDER = 'Names to match (has names)';
+const QUICK_NOTE = 'Scanned test';
+const QUICK_LABEL = 'UNMATCHED: scanned test ';
+const QUICK_BUSY_MS = 45 * 60 * 1000;   // a window still saving a test: the clean-up waits this long at most
+
+/** A Key tab row made for a scanned test (version 33). */
+function isQuickRow_(r) { return String(r[5] || '').indexOf(QUICK_NOTE) > -1; }
+function quickUnmatched_(r) { return isQuickRow_(r) && /^UNMATCHED: /.test(String(r[2])); }
+
+/** The class that took this test (from its Canvas course), else the whole Roster. Course lists are kept 10 minutes. */
+function testRoster_(run) {
+  const roster = readRoster_();
+  const course = courseIdFor_(run);
+  if (!course) return roster;
+  const cache = CacheService.getScriptCache();
+  let ids = null;
+  try { ids = JSON.parse(cache.get('COURSE_IDS::' + course) || 'null'); } catch (e) { ids = null; }
+  if (!ids) {
+    try {
+      ids = canvasGetAll_('/api/v1/courses/' + course + '/users?enrollment_type[]=student').map(u => String(u.id));
+      try { cache.put('COURSE_IDS::' + course, JSON.stringify(ids), 600); } catch (e) { /* too big to keep */ }
+    } catch (e) { return roster; }
+  }
+  const set = {};
+  ids.forEach(i => { set[i] = true; });
+  const inCourse = roster.filter(s => set[s.id]);
+  return inCourse.length ? inCourse : roster;
+}
+
+/** The window opens: the name line and pages per test from last time. Through rpc. */
+function quickStart(run) {
+  if (PAPER_TESTS_OFF) throw new Error('Paper tests are turned off in this version of the tool.');
+  run = String(run || '').trim();
+  if (!run) throw new Error('Pick the test first.');
+  return { ok: true, run: run, area: matchArea_() };
+}
+
+/** Right before saving: folders, codes, and a note that this test is being saved (so the clean-up waits). Through rpc. */
+function quickPrepare(run) {
+  run = String(run || '').trim();
+  if (!run) throw new Error('Pick the test first.');
+  ensureScanTab_();
+  ensurePlanTab_();
+  PropertiesService.getDocumentProperties().setProperty('QUICK::' + run, String(Date.now()));
+  matchPrepareBuild(run);
+  folderByName_(folderByName_(folders_().done, run), NAMES_FOLDER);
+  return { ok: true };
+}
+
+/**
+ * Saves one test from the window. test: { pages: [base64 JPEG, ...] (name area already white), crop: base64 JPEG
+ * (the name strip, kept private) }. Gives the test a code and queues it to be built. Returns { ok, test, code }. Through rpc.
+ */
+function quickSave(run, test) {
+  run = String(run || '').trim();
+  const pages = (test && test.pages) || [];
+  if (!run || !pages.length) throw new Error('Nothing to save for this test.');
+  const f = folders_();
+  const doneFolder = folderByName_(f.done, run);
+  const pagesFolder = folderByName_(doneFolder, PAGES_FOLDER);
+  const stamp = 'q' + Date.now().toString(36) + Math.floor(Math.random() * 1e6).toString(36);
+  const seqs = pages.map((x, j) => stamp + 'p' + (j + 1));
+  const made = pages.map((b64, j) => pagesFolder.createFile(Utilities.newBlob(Utilities.base64Decode(String(b64)), 'image/jpeg', seqs[j] + '-clean.jpg')).getId());
+  // Who wrote it, if Google can read the name strip. Only a suggestion for Match names.
+  let guess = '', cropBlob = null;
+  if (test.crop) {
+    cropBlob = Utilities.newBlob(Utilities.base64Decode(String(test.crop)), 'image/jpeg', 'name.jpg');
+    try {
+      const text = ocrBytes_(cropBlob, { temp: f.temp });
+      guess = text ? (guessStudent_(text, testRoster_(run)).id || '') : '';
+    } catch (e) { guess = ''; }
+  }
+  let code = '', n = 0;
+  const lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    const key = ss_().getSheetByName(TAB_KEY);
+    const used = {};
+    key.getDataRange().getValues().slice(1).forEach(r => { used[String(r[1])] = true; });
+    code = newCode_(used);
+    const plan = ensurePlanTab_();
+    n = plan.getDataRange().getValues().slice(1).filter(r => String(r[0]) === run).length + 1;
+    const when = Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'MMM d');
+    key.appendRow([run, code, QUICK_LABEL + n + ' (' + when + ')', '', 0, QUICK_NOTE + '.']);
+    plan.appendRow([run, n, code, '', seqs.join(','), seqs.map((s, j) => s + '=' + made[j]).join(';'), 'Ready to save', '']);
+  } finally {
+    lock.releaseLock();
+  }
+  if (cropBlob) {
+    try {
+      const fo = folderByName_(doneFolder, NAMES_FOLDER);
+      fo.createFile(cropBlob.setName(code + '.jpg')).setDescription(guess ? 'guess:' + guess : '');
+    } catch (e) { /* Match names shows "no picture" for this one */ }
+  }
+  return { ok: true, test: n, code: code };
+}
+
+/** The window is done saving (the clean-up may run again). Through rpc. */
+function quickDone(run) {
+  PropertiesService.getDocumentProperties().deleteProperty('QUICK::' + String(run || '').trim());
+  return { ok: true };
+}
+
+/** For Match names: each scanned test's name strip (from your private folder), who it is now, and the tool's guess. Through rpc. */
+function webNameCrops(run) {
+  run = String(run || '').trim();
+  const rows = ss_().getSheetByName(TAB_KEY).getDataRange().getValues().slice(1).filter(r => String(r[0]) === run);
+  const crops = {};
+  const dit = folders_().done.getFoldersByName(run);
+  while (dit.hasNext()) {
+    const d = dit.next();
+    if (d.isTrashed()) continue;
+    const it = d.getFoldersByName(NAMES_FOLDER);
+    while (it.hasNext()) {
+      const fo = it.next();
+      if (fo.isTrashed()) continue;
+      const fi = fo.getFiles();
+      while (fi.hasNext()) {
+        const x = fi.next();
+        const m = x.getName().match(/^(S-\d{4})\.jpg$/);
+        if (m) crops[m[1]] = { id: x.getId(), guess: String(x.getDescription() || '').replace(/^guess:/, '') };
+      }
+    }
+  }
+  const tests = rows.filter(isQuickRow_).map((r, i) => {
+    const code = String(r[1]), c = crops[code] || {};
+    return { code: code, n: i + 1, crop: c.id || '', guess: c.guess || '', student: quickUnmatched_(r) ? '' : String(r[3]) };
+  });
+  const testCodes = {};
+  tests.forEach(t => { testCodes[t.code] = true; });
+  const otherWork = {};   // students with another test or file here (not one of these scanned tests)
+  rows.forEach(r => { if (String(r[3]) !== '' && Number(r[4]) > 0 && !testCodes[String(r[1])]) otherWork[String(r[3])] = true; });
+  const full = readRoster_();
+  const list = testRoster_(run).slice();
+  const inList = {};
+  list.forEach(s => { inList[s.id] = true; });
+  tests.forEach(t => { if (t.student && !inList[t.student]) full.filter(s => s.id === t.student).forEach(s => { list.push(s); inList[s.id] = true; }); });
+  return {
+    ok: true, run: run, tests: tests,
+    students: list.sort((a, b) => a.raw.localeCompare(b.raw)).map(s => ({ id: s.id, label: s.raw, other: !!otherWork[s.id] }))
+  };
+}
+
+/**
+ * Saves who each scanned test belongs to. picks: [{ code, studentId }]. The test keeps its code and the Key tab
+ * learns whose it is, so Rowan's grade, Review items and marks stay with it. Through rpc.
+ */
+function webMatchTests(run, picks) {
+  run = String(run || '').trim();
+  const want = (picks || []).filter(p => p && p.code && p.studentId).map(p => ({ code: String(p.code), id: String(p.studentId) }));
+  const lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    const roster = readRoster_();
+    const byId = {};
+    roster.forEach(s => { byId[s.id] = s; });
+    const twice = {};
+    for (let k = 0; k < want.length; k++) {
+      if (twice[want[k].id]) return { ok: false, error: (byId[want[k].id] ? byId[want[k].id].raw : 'One student') + ' is picked for two tests. Pick one of them.' };
+      twice[want[k].id] = true;
+    }
+    const graded = {};
+    const book = claudeGradesBook_();
+    if (book) book.getSheets()[0].getDataRange().getValues().slice(1).forEach(r => { if (String(r[0]).trim() === run && String(r[2]) !== '') graded[String(r[1]).trim()] = true; });
+    const key = ss_().getSheetByName(TAB_KEY);
+    const res = ss_().getSheetByName(TAB_RESULTS);
+    const skipped = [], notes = [];
+    let matched = 0;
+    want.forEach(p => {
+      const data = key.getDataRange().getValues();
+      let at = -1;
+      for (let i = 1; i < data.length; i++) if (String(data[i][0]) === run && String(data[i][1]) === p.code && isQuickRow_(data[i])) { at = i; break; }
+      if (at < 0) { skipped.push(p.code + ' is not one of this test’s scanned tests any more.'); return; }
+      const s = byId[p.id];
+      if (!s) { skipped.push(p.code + ': that student is not on your class list. Update the class list in Settings, then try again.'); return; }
+      const row = data[at];
+      if (String(row[3]) === s.id && !quickUnmatched_(row)) return;
+      // the student's other codes for this test: unused ones are dropped; one with work means they already have a test
+      const others = [];
+      for (let i = 1; i < data.length; i++) {
+        if (i === at || String(data[i][0]) !== run || String(data[i][3]) !== s.id) continue;
+        others.push({ row: i + 1, code: String(data[i][1]), used: Number(data[i][4]) > 0 || !!graded[String(data[i][1])] });
+      }
+      const busy = others.filter(o => o.used)[0];
+      if (busy) { skipped.push(s.raw + ' already has work here (' + busy.code + '). Change that one first, or check the right student is picked.'); return; }
+      const was = quickUnmatched_(row) ? '' : String(row[2]);
+      key.getRange(at + 1, 3, 1, 2).setValues([[s.raw, s.id]]);
+      key.getRange(at + 1, 6).setValue(String(row[5] || '') + ' | Matched in the app' + (was ? ' (changed)' : '') + '.');
+      deleteRowNumbers_(key, others.map(o => o.row));
+      if (was && res) {   // it was sent to Canvas for someone else: send it again, to the right student
+        const rd = res.getDataRange().getValues();
+        for (let i = 1; i < rd.length; i++) {
+          if (String(rd[i][0]).trim() !== p.code || String(rd[i][6] || '') === '') continue;
+          res.getRange(i + 1, 6, 1, 2).setValues([['', '']]);
+          if (!/^Kept/.test(String(rd[i][5]))) notes.push(p.code + ' was already sent to Canvas for ' + was + '. It will go to ' + s.raw + ' on the next send. Clear ' + was + '’s grade in Canvas by hand.');
+        }
+      }
+      log_(run, p.code, 'Matched in the app', was ? 'Scanned test, changed to another student.' : 'Scanned test.');
+      matched++;
+    });
+    const left = key.getDataRange().getValues().slice(1).filter(r => String(r[0]) === run && quickUnmatched_(r)).length;
+    return { ok: true, matched: matched, left: left, skipped: skipped, notes: notes };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function quickHtml_(run) {
+  return '<!doctype html><html><head><meta charset="utf-8">' + pdfHead_(false, String(run || '')) + '</head>' + QUICK_PAGE_HTML + '</html>';
+}
+
+const QUICK_PAGE_HTML = `
+<body>
+<style>
+  :root{--fg:#17202e;--muted:#566376;--line:#d8dee8;--soft:#f2f4f8;--blue:#23395d;--blue-soft:#e6ebf5;--green:#0b6e5f;--green-soft:#e0f2ee;--red:#b42318;--amber-soft:#fff3d1}
+  *{box-sizing:border-box}
+  body{margin:0;font-family:ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;font-size:14px;color:var(--fg);background:#fff;height:100vh;display:flex;flex-direction:column}
+  .steps{display:flex;gap:6px;padding:10px 16px;border-bottom:1px solid var(--line);align-items:center;flex-wrap:wrap}
+  .steps span{padding:5px 10px;border-radius:14px;background:var(--soft);color:var(--muted);font-size:13px}
+  .steps span.on{background:var(--blue);color:#fff;font-weight:bold}
+  .steps span.done{background:var(--green-soft);color:var(--green)}
+  .steps .run{margin-left:auto;font-weight:bold;color:var(--fg);background:none}
+  .body{flex:1;overflow:auto;padding:16px 20px;min-height:0}
+  .foot{display:flex;gap:10px;align-items:center;padding:10px 16px;border-top:1px solid var(--line)}
+  .foot .msg{flex:1;color:var(--muted)}
+  .foot .msg.err{color:var(--red);font-weight:bold}
+  button{font-family:inherit;font-size:14px;padding:8px 14px;border-radius:6px;border:1px solid var(--line);background:#fff;cursor:pointer}
+  button.go{background:var(--blue);color:#fff;border-color:var(--blue);font-weight:bold}
+  button:disabled{opacity:.5;cursor:default}
+  button:focus-visible,input:focus-visible{outline:2px solid var(--blue);outline-offset:2px}
+  h2{font-size:18px;margin:0 0 6px}
+  h3{font-size:15px;margin:14px 0 8px}
+  p.lead{margin:0 0 14px;color:var(--muted);max-width:820px;line-height:1.45}
+  .opts{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:12px;font-size:15px}
+  .opts input[type=number]{width:64px;font-size:15px;padding:5px}
+  .row{display:flex;gap:18px;align-items:flex-start;flex-wrap:wrap}
+  .big{position:relative;width:520px;max-width:100%;border:1px solid var(--line);background:var(--soft);user-select:none}
+  .big canvas{width:100%;display:block}
+  .shade{position:absolute;left:0;right:0;top:0;background:rgba(255,255,255,.9);border-bottom:3px solid var(--red);pointer-events:none}
+  .handle{position:absolute;left:0;right:0;height:24px;margin-top:-12px;cursor:ns-resize}
+  .handle b{position:absolute;right:6px;top:3px;background:var(--red);color:#fff;font-size:11px;padding:2px 6px;border-radius:3px}
+  .side{flex:1;min-width:280px}
+  .mini{display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:8px}
+  .mini>div{position:relative;border:1px solid var(--line);background:var(--soft)}
+  .mini canvas{width:100%;display:block}
+  .mini .cap{position:absolute;left:4px;bottom:4px;background:#fff;font-size:11px;padding:1px 5px;border-radius:3px;color:var(--muted)}
+  .box{background:var(--soft);border-radius:8px;padding:14px 16px;max-width:780px;line-height:1.5;white-space:pre-wrap;margin-bottom:12px}
+  .box.bad{background:#fde8e6}
+  .bar{height:10px;background:var(--soft);border-radius:5px;overflow:hidden;max-width:520px;margin:12px 0}
+  .bar i{display:block;height:100%;width:0;background:var(--green);transition:width .3s}
+  .center{padding:60px;text-align:center;color:var(--muted)}
+  label.tick{display:flex;gap:8px;align-items:flex-start;line-height:1.4}
+</style>
+<div class="steps" id="steps"></div>
+<div class="body" id="body"><div class="center">Loading...</div></div>
+<div class="foot"><span class="msg" id="msg"></span><button id="back" type="button">Cancel</button><button id="third" type="button" hidden></button><button id="next" class="go" type="button" disabled>Next</button></div>
+<script>
+var $ = function(id){ return document.getElementById(id); };
+function el(tag, cls, text){ var e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined) e.textContent = text; return e; }
+function say(t, bad){ $('msg').textContent = t || ''; $('msg').className = 'msg' + (bad ? ' err' : ''); }
+function call(fn){ var args = Array.prototype.slice.call(arguments, 1); return new Promise(function(ok, no){ var r = google.script.run.withSuccessHandler(ok).withFailureHandler(no); r[fn].apply(r, args); }); }
+function rpc(name, args){ return call('rpc', name, args || []); }
+function errText(e){ return (e && e.message) ? e.message : String(e); }
+function queue(jobs, n){ var i = 0; function next(){ if (i >= jobs.length) return Promise.resolve(); var j = jobs[i++]; return j().then(next, next); } var w = []; for (var k = 0; k < (n || 3); k++) w.push(next()); return Promise.all(w); }
+function plural(n, w){ return n + ' ' + w + (n === 1 ? '' : 's'); }
+
+var S = { run: RUN, pages: [], per: 1, strip: 0.12, blankAll: false, files: [], saved: {}, busy: false };
+var STEPS = ['Check the split and the name line', 'Cover the names and save', 'Done'];
+function steps(n){
+  var b = $('steps'); b.innerHTML = '';
+  STEPS.forEach(function(t, i){ b.appendChild(el('span', i === n ? 'on' : (i < n ? 'done' : ''), (i + 1) + '. ' + t)); });
+  b.appendChild(el('span', 'run', S.run));
+}
+$('back').onclick = function(){ if (!S.busy) google.script.host.close(); };
+steps(0);
+
+/* ---------- getting the scan ---------- */
+function fromParent(){
+  try { var q = parent.QUICK; if (q && q.run === RUN && q.files && q.files.length) { parent.QUICK = null; return q; } } catch (e) {}
+  return null;
+}
+rpc('quickStart', [RUN]).then(function(r){
+  if (r && r.area) { S.strip = r.area.strip; S.blankAll = r.area.blankAll; S.lastPer = r.area.per || 0; }
+  var q = fromParent();
+  if (q) return load(q.files, q.blank);
+  picker();
+}).catch(function(e){ $('body').innerHTML = ''; say(errText(e), true); });
+
+function picker(){
+  var b = $('body'); b.innerHTML = '';
+  b.appendChild(el('h2', '', 'Pick the class scan'));
+  b.appendChild(el('p', 'lead', 'One PDF of the whole class is best. Several PDFs work too (they go in name order). The names are covered here, in your browser, before anything is saved to Drive.'));
+  var f = el('input'); f.type = 'file'; f.multiple = true; f.accept = '.pdf,application/pdf'; b.appendChild(f);
+  f.onchange = function(){ var list = Array.prototype.slice.call(f.files || []); if (list.length) load(list, null); };
+}
+function isPdf(f){ return /[.]pdf$/i.test(f.name) || f.type === 'application/pdf'; }
+function load(files, blank){
+  files = Array.prototype.slice.call(files).filter(isPdf).sort(function(a, b){ return a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }); });
+  if (!files.length) { say('Pick a PDF of the scan.', true); return picker(); }
+  S.files = files; S.pages = [];
+  $('body').innerHTML = ''; $('body').appendChild(el('div', 'center', 'Opening the scan...'));
+  var chain = Promise.resolve(), blankPages = 0;
+  files.forEach(function(file){
+    chain = chain.then(function(){ return file.arrayBuffer(); }).then(function(buf){ return openPdf(new Uint8Array(buf)); }).then(function(doc){
+      for (var i = 1; i <= doc.numPages; i++) S.pages.push({ doc: doc, n: i });
+    });
+  });
+  if (blank && isPdf(blank)) chain = chain.then(function(){ return blank.arrayBuffer().then(function(buf){ return openPdf(new Uint8Array(buf)); }).then(function(d){ blankPages = d.numPages; }).catch(function(){}); });
+  chain.then(function(){
+    var total = S.pages.length;
+    if (!total) throw new Error('The scan has no pages.');
+    var fits = [blankPages, S.lastPer].filter(function(k){ return k > 0 && total % k === 0; });
+    S.per = fits.length ? fits[0] : (blankPages || S.lastPer || 1);
+    say(''); check();
+  }).catch(function(e){ say('Could not open the scan: ' + errText(e), true); picker(); });
+}
+
+/* ---------- drawing pages (all in this browser) ---------- */
+function pageObj(i){ var p = S.pages[i]; if (!p.pg) p.pg = p.doc.getPage(p.n); return p.pg; }
+function renderFull(i, widthPx){
+  return pageObj(i).then(function(pg){
+    var base = pg.getViewport({ scale: 1 });
+    var vp = pg.getViewport({ scale: widthPx / base.width });
+    var cv = document.createElement('canvas'); cv.width = Math.round(vp.width); cv.height = Math.round(vp.height);
+    var x = cv.getContext('2d'); x.fillStyle = '#fff'; x.fillRect(0, 0, cv.width, cv.height);
+    return pg.render({ canvasContext: x, viewport: vp }).promise.then(function(){ return cv; });
+  });
+}
+function drawTop(i, cv, widthPx, bottom){
+  return renderFull(i, widthPx).then(function(full){
+    var h = Math.max(1, Math.ceil(full.height * Math.min(1, bottom)));
+    cv.width = full.width; cv.height = h;
+    cv.getContext('2d').drawImage(full, 0, 0, full.width, h, 0, 0, full.width, h);
+  });
+}
+function firsts(){ var t = []; for (var i = 0; i + S.per <= S.pages.length; i += S.per) t.push(i); return t; }
+function even(){ return S.per >= 1 && S.pages.length % S.per === 0 && S.pages.length / S.per >= 1; }
+
+/* ---------- step 1: the split and the name line, on one screen ---------- */
+function check(){
+  steps(0);
+  var b = $('body'); b.innerHTML = '';
+  b.appendChild(el('h2', '', 'Check the split and the name line'));
+  var o = el('div', 'opts');
+  o.appendChild(el('span', '', plural(S.pages.length, 'page') + ' scanned. Pages in each student’s test:'));
+  var n = el('input'); n.type = 'number'; n.min = '1'; n.max = String(S.pages.length); n.value = String(S.per); o.appendChild(n);
+  var sum = el('strong'); o.appendChild(sum);
+  b.appendChild(o);
+  var warn = el('div', 'box bad'); warn.hidden = true; b.appendChild(warn);
+  var row = el('div', 'row'); b.appendChild(row);
+  var left = el('div');
+  left.appendChild(el('p', 'lead', 'Drag the red line just below the name. Everything above it is covered on the first page of every test.')).style.maxWidth = '520px';
+  var big = el('div', 'big'); var cv = el('canvas'); big.appendChild(cv);
+  var shade = el('div', 'shade'); big.appendChild(shade);
+  var handle = el('div', 'handle'); handle.appendChild(el('b', '', 'drag')); big.appendChild(handle);
+  left.appendChild(big); row.appendChild(left);
+  var side = el('div', 'side'); row.appendChild(side);
+  var lab = el('label', 'tick'); var cb = el('input'); cb.type = 'checkbox'; cb.checked = S.blankAll;
+  lab.appendChild(cb); lab.appendChild(el('span', '', 'Also cover the top of every other page (students wrote their name on every page)'));
+  side.appendChild(lab);
+  side.appendChild(el('h3', '', 'The top of every test'));
+  side.appendChild(el('p', 'lead', 'Each one should be a first page, with the name under the white. If one shows the middle of a test, the pages-per-test number is off or a page is missing.'));
+  var mini = el('div', 'mini'); side.appendChild(mini);
+  var minis = [];
+  function place(){
+    var pct = (S.strip * 100) + '%';
+    shade.style.height = pct; handle.style.top = pct;
+    minis.forEach(function(m){ m.shade.style.height = (100 * S.strip / m.bottom) + '%'; });
+  }
+  function split(){
+    var k = parseInt(n.value, 10);
+    S.per = k > 0 ? k : 1;
+    mini.innerHTML = ''; minis = [];
+    if (!even()) {
+      sum.textContent = '';
+      warn.hidden = false; warn.innerHTML = '';
+      warn.appendChild(document.createTextNode(plural(S.pages.length, 'page') + ' don’t split evenly into tests of ' + S.per + '. A page may be missing or scanned twice. Fix the number, or do this test step by step (you click where each test starts). '));
+      var alt = el('button', '', 'Do it step by step instead'); alt.type = 'button'; alt.onclick = stepByStep; warn.appendChild(alt);
+      $('next').disabled = true; $('next').textContent = 'Cover the names and save';
+      return;
+    }
+    warn.hidden = true;
+    var t = firsts();
+    sum.textContent = '= ' + plural(t.length, 'test');
+    $('next').disabled = false; $('next').textContent = 'Cover the names and save ' + plural(t.length, 'test');
+    var bottom = Math.min(1, Math.max(0.25, S.strip + 0.14));
+    var jobs = [];
+    t.forEach(function(first, k){
+      var d = el('div'); var c2 = el('canvas'); d.appendChild(c2); var s2 = el('div', 'shade'); d.appendChild(s2); d.appendChild(el('span', 'cap', 'Test ' + (k + 1)));
+      mini.appendChild(d); var m = { cv: c2, shade: s2, bottom: bottom }; minis.push(m);
+      jobs.push(function(){ return drawTop(first, c2, 340, bottom); });
+    });
+    place(); queue(jobs, 4);
+  }
+  var timer = null;
+  n.oninput = function(){ clearTimeout(timer); timer = setTimeout(split, 350); };
+  cb.onchange = function(){ S.blankAll = cb.checked; };
+  renderFull(0, 1040).then(function(full){ cv.width = full.width; cv.height = full.height; cv.getContext('2d').drawImage(full, 0, 0); place(); });
+  split(); place();
+  var dragging = false;
+  function move(e){
+    if (!dragging) return;
+    var r = big.getBoundingClientRect();
+    var y = (e.touches ? e.touches[0].clientY : e.clientY) - r.top;
+    S.strip = Math.min(0.6, Math.max(0.02, y / r.height)); place();
+    e.preventDefault();
+  }
+  handle.onmousedown = function(e){ dragging = true; e.preventDefault(); };
+  big.onmousedown = function(e){ dragging = true; move(e); };
+  document.onmousemove = move;
+  document.onmouseup = function(){ if (dragging) { dragging = false; split(); } };
+  $('next').onclick = save;
+}
+
+/* Uneven scan: the old way (upload the scan, then click where each test starts in Match names) */
+function stepByStep(){
+  S.busy = true; steps(1);
+  var b = $('body'); b.innerHTML = '';
+  b.appendChild(el('h2', '', 'Uploading the scan for the step-by-step way'));
+  b.appendChild(el('p', 'lead', 'The scan goes to your private scan folder (it still has names). Next, Match names lets you click where each test starts.'));
+  var bar = el('div', 'bar'); var fill = el('i'); bar.appendChild(fill); b.appendChild(bar);
+  $('next').disabled = true; $('back').disabled = true;
+  var total = S.files.reduce(function(s, x){ return s + x.size; }, 0), base = 0, chain = Promise.resolve();
+  S.files.forEach(function(x, i){
+    chain = chain.then(function(){
+      say('Uploading ' + x.name + ' (' + (i + 1) + ' of ' + S.files.length + ')...');
+      var start = base;
+      return parent.uploadFile('scan', RUN, x, function(got){ fill.style.width = (100 * (start + got) / total) + '%'; }).then(function(){ base = start + x.size; });
+    });
+  });
+  chain.then(function(){ S.busy = false; parent.quickToOld(RUN); }).catch(function(e){ S.busy = false; $('back').disabled = false; say('Upload stopped: ' + errText(e), true); });
+}
+
+/* ---------- step 2: cover the names and save ---------- */
+function cropOf(full){
+  var h = Math.max(1, Math.ceil(full.height * Math.min(1, S.strip + 0.015)));
+  var w = Math.min(1000, full.width), sc = w / full.width;
+  var c = document.createElement('canvas'); c.width = w; c.height = Math.max(1, Math.round(h * sc));
+  var x = c.getContext('2d'); x.fillStyle = '#fff'; x.fillRect(0, 0, c.width, c.height);
+  x.drawImage(full, 0, 0, full.width, h, 0, 0, c.width, c.height);
+  return c.toDataURL('image/jpeg', 0.85).split(',')[1];
+}
+function save(){
+  if (!even()) return;
+  S.busy = true; steps(1);
+  var t = firsts();
+  var b = $('body'); b.innerHTML = '';
+  b.appendChild(el('h2', '', 'Covering the names'));
+  b.appendChild(el('p', 'lead', 'Your browser paints the name area white and turns every page into a flat picture, so the name is gone for good. Then Google reads each page once more: a test where a name still shows is held back for you, not sent to Rowan. Keep this open until it says Done.'));
+  var bar = el('div', 'bar'); var fill = el('i'); bar.appendChild(fill); b.appendChild(bar);
+  $('next').disabled = true; $('back').disabled = true;
+  rpc('matchRemember', [S.strip, S.blankAll, S.per]).catch(function(){});
+  var savedTests = [], done = 0, failed = null;
+  function saveOne(first){
+    var pages = [], crop = '', chain = Promise.resolve();
+    for (var j = 0; j < S.per; j++) (function(j){
+      chain = chain.then(function(){ return renderFull(first + j, 1700); }).then(function(full){
+        if (j === 0) crop = cropOf(full);
+        if (j === 0 || S.blankAll) { var x = full.getContext('2d'); x.fillStyle = '#fff'; x.fillRect(0, 0, full.width, Math.ceil(full.height * S.strip)); }
+        pages.push(full.toDataURL('image/jpeg', 0.82).split(',')[1]);
+        full.width = 1; full.height = 1;
+      });
+    })(j);
+    return chain.then(function(){ return rpc('quickSave', [RUN, { pages: pages, crop: crop }]); }).then(function(r){
+      S.saved[first] = true;
+      if (r && r.test) savedTests.push(r.test);
+      done++; fill.style.width = (55 * done / todo.length) + '%';
+      say('Covered the names on ' + done + ' of ' + todo.length + ' tests...');
+    }).catch(function(e){ failed = failed || e; });
+  }
+  function buildAll(){
+    if (!savedTests.length) return Promise.resolve({ made: 0, held: 0 });
+    var groups = [], built = 0, made = 0, held = 0;
+    for (var g = 0; g < savedTests.length; g += 2) groups.push(savedTests.slice(g, g + 2));
+    say('Checking each page for names and making the coded PDFs...');
+    return queue(groups.map(function(grp){ return function(){
+      return rpc('matchBuildTests', [RUN, grp]).then(function(r){
+        built += grp.length; fill.style.width = (55 + 40 * built / savedTests.length) + '%';
+        var c = r && r.counts && r.counts[RUN]; if (c) { made += c.made; held += c.held; }
+        say('Made ' + built + ' of ' + savedTests.length + ' coded PDFs...');
+      });
+    }; }), 4).then(function(){ return { made: made, held: held }; });
+  }
+  var todo = t.filter(function(first){ return !S.saved[first]; });
+  rpc('quickPrepare', [RUN]).then(function(){
+    return queue(todo.map(function(first){ return function(){ return saveOne(first); }; }), 3);
+  }).then(function(){
+    return buildAll().catch(function(){ return { made: 0, held: 0, late: true }; });
+  }).then(function(counts){
+    return rpc('quickDone', [RUN]).catch(function(){}).then(function(){ return call('matchBuild').catch(function(){ return null; }); }).then(function(){ finish(counts, failed, t.length); });
+  }).catch(function(e){ failed = failed || e; finish({ made: 0, held: 0 }, failed, t.length); });
+}
+function finish(counts, failed, total){
+  S.busy = false; steps(2); fill100();
+  var b = $('body'); b.innerHTML = '';
+  var left = Object.keys(S.saved).length < total;
+  b.appendChild(el('h2', '', left ? 'Stopped partway' : 'Done: the names are covered'));
+  var lines = [];
+  if (counts.made) lines.push(plural(counts.made, 'test') + ' saved in “2 Ready for Claude” with codes, no names.');
+  if (counts.held) lines.push(plural(counts.held, 'test') + ' held back because a name may still show. They are listed on the test’s card: open one, and if no name shows, send it to Rowan.');
+  if (!counts.made && !counts.held && !left) lines.push('Saved. The coded PDFs are still being made (auto-run finishes them within about 10 minutes, or click Refresh on the home page in a minute).');
+  if (left) lines.push('Stopped after ' + Object.keys(S.saved).length + ' of ' + total + ' tests: ' + errText(failed) + '. Click Try the rest again. The ones already saved stay saved.');
+  else {
+    lines.push('');
+    lines.push('Next: Download for Rowan, drag the zip into your Rowan chat and say “grade.”');
+    lines.push('While Rowan grades, match the names. Do it any time before you send grades to Canvas; each grade stays with its test.');
+  }
+  b.appendChild(el('div', 'box' + (left ? ' bad' : ''), lines.join(String.fromCharCode(10))));
+  say('');
+  $('back').disabled = false; $('back').textContent = 'Close';
+  if (left) {
+    $('next').disabled = false; $('next').textContent = 'Try the rest again'; $('next').onclick = save;
+    return;
+  }
+  $('third').hidden = false; $('third').textContent = 'Match names'; $('third').onclick = function(){ parent.quickAfter(RUN, 'names'); };
+  $('next').disabled = false; $('next').textContent = 'Download for Rowan'; $('next').onclick = function(){ parent.quickAfter(RUN, 'zip'); };
+}
+function fill100(){ var f = document.querySelector('.bar i'); if (f) f.style.width = '100%'; }
+</script>
+</body>
+`;
 
 const MATCH_PAGE_HTML = `
 <body>
@@ -2274,6 +2824,14 @@ function sendGradesFor_(asg) {
   }
 
   const key = ss_().getSheetByName(TAB_KEY).getDataRange().getValues().slice(1);
+  // Version 33: scanned tests not matched to a student yet can't go to Canvas
+  const unnamed = key.filter(r => (String(r[0]) === asg.name || String(r[0]).replace(/ \d{4}-\d{2}-\d{2}$/, '') === asg.name) && quickUnmatched_(r)).length;
+  if (unnamed > 0) {
+    const go2 = ui.alert('Some tests are not matched to a student yet',
+      unnamed + ' scanned test(s) for "' + asg.name + '" are not matched to a student, so their grades can\'t go to Canvas yet. Click Match names on the test\'s card in the app first.\n\n' +
+      'Send the matched ones now anyway?', ui.ButtonSet.YES_NO);
+    if (go2 !== ui.Button.YES) return;
+  }
   const codeInfo = {};
   key.forEach(r => { codeInfo[String(r[1])] = { run: String(r[0]), canvasId: String(r[3]) }; });
   const res = ss_().getSheetByName(TAB_RESULTS);
@@ -4279,7 +4837,12 @@ function webStatusFast_() {
   tab(mine, TAB_CANVAS).forEach(r => { if (r[0] && r[3] !== '') saved[String(r[0])] = 'saved:' + String(r[3]); });
   const logRows = tab(mine, TAB_LOG);
   const unmatchedCount = {};
-  key.forEach(r => { if (/^UNMATCHED: /.test(String(r[2]))) unmatchedCount[String(r[0])] = (unmatchedCount[String(r[0])] || 0) + 1; });
+  const toName = {}, quickRun = {};   // version 33: scanned tests (matched later; not "flagged")
+  key.forEach(r => {
+    const kr = String(r[0]);
+    if (isQuickRow_(r)) { quickRun[kr] = true; if (quickUnmatched_(r)) toName[kr] = (toName[kr] || 0) + 1; return; }
+    if (/^UNMATCHED: /.test(String(r[2]))) unmatchedCount[kr] = (unmatchedCount[kr] || 0) + 1;
+  });
   const dismissedIn = run => { const d = {}; String(allProps['CHK::' + run] || '').split('\n').forEach(x => { if (x) d[x] = true; }); return d; };
 
   const under = (list, parentId) => list.filter(x => x.parents.indexOf(parentId) > -1);
@@ -4354,13 +4917,15 @@ function webStatusFast_() {
       notes: !!notesFile,
       heldFiles: heldList
     };
-    if (a.toMatch || a.scans) a.paper = true;
+    a.toName = toName[run] || 0;   // version 33
+    if (a.toMatch || a.scans || quickRun[run]) a.paper = true;
     if (PAPER_TESTS_OFF) {   // version 27: no test features on the cards
-      a.paper = false; a.scans = 0; a.toMatch = 0; a.toBuild = 0; a.held = 0; a.heldFiles = []; a.key = null; a.notes = false;
+      a.paper = false; a.scans = 0; a.toMatch = 0; a.toBuild = 0; a.held = 0; a.heldFiles = []; a.key = null; a.notes = false; a.toName = 0;
       if (a.tests !== undefined) { a.tests = 0; a.curved = 0; }
     }
     a.next = a.inbox || a.scans ? 'clean' : a.toMatch ? 'match' : a.toBuild ? 'clean' : a.toCheck ? 'check' : a.toGrade ? 'rowan'
       : a.review ? 'review' : a.toSend ? 'send' : a.graded ? 'finish' : (a.paper || a.canvas || !a.onKey) ? 'get' : 'old';
+    if (a.toName && (a.next === 'send' || a.next === 'finish')) a.next = 'name';   // version 33: match names before sending
     return a;
   });
   let auto = false;
@@ -4471,7 +5036,12 @@ function webStatusSlow_() {
   const logSh = ss_().getSheetByName(TAB_LOG);
   const logRows = logSh ? logSh.getDataRange().getValues().slice(1) : [];
   const unmatchedCount = {};
-  key.forEach(r => { if (/^UNMATCHED: /.test(String(r[2]))) unmatchedCount[String(r[0])] = (unmatchedCount[String(r[0])] || 0) + 1; });
+  const toName = {}, quickRun = {};   // version 33: scanned tests (matched later; not "flagged")
+  key.forEach(r => {
+    const kr = String(r[0]);
+    if (isQuickRow_(r)) { quickRun[kr] = true; if (quickUnmatched_(r)) toName[kr] = (toName[kr] || 0) + 1; return; }
+    if (/^UNMATCHED: /.test(String(r[2]))) unmatchedCount[kr] = (unmatchedCount[kr] || 0) + 1;
+  });
   const list = names.map(run => {
     const readyFo = (() => { const it = f.ready.getFoldersByName(run); while (it.hasNext()) { const x = it.next(); if (!x.isTrashed()) return x; } return null; })();
     const doneFo = (() => { const it = f.done.getFoldersByName(run); while (it.hasNext()) { const x = it.next(); if (!x.isTrashed()) return x; } return null; })();
@@ -4510,13 +5080,15 @@ function webStatusSlow_() {
         return out;
       })()
     };
-    if (a.toMatch || a.scans) a.paper = true;
+    a.toName = toName[run] || 0;   // version 33
+    if (a.toMatch || a.scans || quickRun[run]) a.paper = true;
     if (PAPER_TESTS_OFF) {   // version 27: no test features on the cards
-      a.paper = false; a.scans = 0; a.toMatch = 0; a.toBuild = 0; a.held = 0; a.heldFiles = []; a.key = null; a.notes = false;
+      a.paper = false; a.scans = 0; a.toMatch = 0; a.toBuild = 0; a.held = 0; a.heldFiles = []; a.key = null; a.notes = false; a.toName = 0;
       if (a.tests !== undefined) { a.tests = 0; a.curved = 0; }
     }
     a.next = a.inbox || a.scans ? 'clean' : a.toMatch ? 'match' : a.toBuild ? 'clean' : a.toCheck ? 'check' : a.toGrade ? 'rowan'
       : a.review ? 'review' : a.toSend ? 'send' : a.graded ? 'finish' : (a.paper || a.canvas || !a.onKey) ? 'get' : 'old';
+    if (a.toName && (a.next === 'send' || a.next === 'finish')) a.next = 'name';   // version 33: match names before sending
     return a;
   });
   let auto = false;
@@ -4649,7 +5221,7 @@ async function webProcess_(looseRun) {
 
 /** The Review or Match window, to show inside the web page. */
 function webView(name, run) {
-  const html = name === 'review' ? reviewHtml_() : name === 'match' ? matchHtml_(run) : name === 'viewer' ? viewerHtml_(run) : name === 'check' ? checkHtml_(run) : '';
+  const html = name === 'review' ? reviewHtml_() : name === 'match' ? matchHtml_(run) : name === 'viewer' ? viewerHtml_(run) : name === 'check' ? checkHtml_(run) : name === 'quick' ? quickHtml_(run) : '';
   if (!html) throw new Error('Unknown page.');
   if (name === 'review') ensureReviewTab_();
   if (name === 'viewer') ensureMarksTab_();
@@ -5379,6 +5951,14 @@ function webDismissCheck(run, code, file) {
  * and any grade, review or marks Rowan wrote under the old code move with it.
  */
 function webLabelUnmatched(run, code, studentId) {
+  // Version 33: a scanned test keeps its code; only the Key learns whose it is
+  const quickRow = ss_().getSheetByName(TAB_KEY).getDataRange().getValues().slice(1).filter(r => String(r[0]) === String(run) && String(r[1]) === String(code) && isQuickRow_(r))[0];
+  if (quickRow) {
+    const m = webMatchTests(run, [{ code: code, studentId: studentId }]);
+    if (!m.ok) return m;
+    if (m.skipped.length) return { ok: false, error: m.skipped[0] };
+    return { ok: true, text: 'Matched. The test keeps its code, ' + code + '.' + (m.notes.length ? ' ' + m.notes.join(' ') : '') };
+  }
   const roster = readRoster_();
   const s = roster.filter(x => x.id === String(studentId))[0];
   if (!s) return { ok: false, error: 'Pick a student from the list.' };
@@ -6028,6 +6608,13 @@ const WEB_HOME_HTML = `<!doctype html>
   .modal[hidden]{display:none}
   .dialog{background:#fff;border-radius:14px;width:560px;max-width:100%;max-height:90vh;overflow:auto;padding:22px 24px;box-shadow:0 18px 50px rgba(15,23,42,.28)}
   .dialog.wide{width:860px}
+  .qrow{display:grid;grid-template-columns:1fr 290px;gap:14px;align-items:center;padding:10px 0;border-top:1px solid var(--line)}
+  .qpic img{width:100%;display:block;border:1px solid var(--line);background:var(--soft);min-height:36px}
+  .qpic span{color:var(--muted);font-size:13px}
+  .qside select{margin-top:4px}
+  .qcode{color:var(--muted);font-size:12.5px}
+  .qnote{font-size:12.5px;color:var(--teal);margin-top:3px;min-height:16px}
+  .qnote.bad{color:var(--red);font-weight:600}
   .dialog h3{font-size:18px;margin-bottom:12px;letter-spacing:-.01em}
   .dialog p{margin:0 0 10px;line-height:1.5;white-space:pre-wrap}
   .dialog label{display:block;font-weight:600;margin:12px 0 4px;font-size:13.5px}
@@ -6312,9 +6899,13 @@ function notesFields(d, run){
   };
 }
 
+/* Version 33: upload the class scan. A PDF scan has its names covered right here in your browser (the Cover the
+   names window); phone pictures go the old way (uploaded, then Match names). */
+var QUICK = null;
+function isPdfFile(x){ return /[.]pdf$/i.test(x.name) || x.type === 'application/pdf'; }
 function uploadScan(run){
-  var d = openDialog('Upload the class scan: ' + run);
-  d.appendChild(el('p', '', 'Pick the scan of the whole class. One big PDF is fine; several PDFs or phone pictures work too.'));
+  var d = openDialog('Paper test: ' + run);
+  d.appendChild(el('p', '', 'Pick the scan of the whole class (one PDF is best). Your browser covers the names before anything is saved to Drive.'));
   var f = el('input'); f.type = 'file'; f.multiple = true; f.accept = '.pdf,image/*'; d.appendChild(f);
   d.appendChild(el('label', '', 'Answer key (optional, you can add it later)'));
   var kf = el('input'); kf.type = 'file'; kf.accept = '.pdf,.doc,.docx,.txt,image/*'; d.appendChild(kf);
@@ -6323,19 +6914,114 @@ function uploadScan(run){
   var nf = notesFields(d, run);
   var err = el('div', 'err'); d.appendChild(err);
   var fill = bar(d); fill.parentNode.style.display = 'none';
-  var row = buttons(d, [{ label: 'Cancel', fn: closeDialog }, { label: 'Upload and read the pages', cls: 'go', fn: function(){
+  var row = buttons(d, [{ label: 'Cancel', fn: closeDialog }, { label: 'Next: cover the names', cls: 'go', fn: function(){
     var files = Array.prototype.slice.call(f.files || []);
     if (!files.length) { err.textContent = 'Pick the scan file first.'; return; }
+    var pdfs = files.every(isPdfFile);
     row.querySelectorAll('button').forEach(function(b){ b.disabled = true; });
-    fill.parentNode.style.display = 'block'; err.style.color = 'var(--muted)';
-    var total = files.reduce(function(n, x){ return n + x.size; }, 0) + (kf.files[0] ? kf.files[0].size : 0), doneBytes = 0;
+    DLG_BUSY = true; err.style.color = 'var(--muted)';
     var chain = Promise.resolve();
-    files.forEach(function(x, i){ chain = chain.then(function(){ err.textContent = 'Uploading ' + x.name + ' (' + (i + 1) + ' of ' + files.length + ')...'; var base = doneBytes; return uploadFile('scan', run, x, function(n){ fill.style.width = (100 * (base + n) / total) + '%'; }).then(function(){ doneBytes = base + x.size; }); }); });
-    if (kf.files[0]) chain = chain.then(function(){ err.textContent = 'Uploading the answer key...'; var base = doneBytes; return uploadFile('key', run, kf.files[0], function(n){ fill.style.width = (100 * (base + n) / total) + '%'; }); });
+    if (kf.files[0]) chain = chain.then(function(){ err.textContent = 'Uploading the answer key...'; fill.parentNode.style.display = 'block'; return uploadFile('key', run, kf.files[0], function(n){ fill.style.width = (100 * n / kf.files[0].size) + '%'; }); });
     else if (kt.value.trim()) chain = chain.then(function(){ return call('webSaveKeyText', run, kt.value); });
     chain = chain.then(function(){ return nf.save(function(t){ err.textContent = t; }); });
-    chain.then(function(){ clean('', 0, { scan: run }); }).catch(function(e){ err.style.color = ''; err.textContent = 'Upload stopped: ' + errText(e); row.querySelectorAll('button').forEach(function(b){ b.disabled = false; }); });
+    chain.then(function(){
+      if (pdfs) {
+        QUICK = { run: run, files: files, blank: nf.blankFile() };
+        closeDialog(); openView('quick', 'Cover the names: ' + run, run);
+      } else uploadScansOld(run, files);
+    }).catch(function(e){ DLG_BUSY = false; err.style.color = ''; err.textContent = 'Upload stopped: ' + errText(e); row.querySelectorAll('button').forEach(function(b){ b.disabled = false; }); });
   } }]);
+}
+/* Pictures, or a scan that doesn't split evenly: upload it to the private scan folder, read it, then Match names */
+function uploadScansOld(run, files){
+  var d = openDialog('Upload the class scan: ' + run); DLG_BUSY = true;
+  var p = el('p', '', 'Uploading...'); d.appendChild(p);
+  var fill = bar(d);
+  var total = files.reduce(function(n, x){ return n + x.size; }, 0), doneBytes = 0, chain = Promise.resolve();
+  files.forEach(function(x, i){ chain = chain.then(function(){ p.textContent = 'Uploading ' + x.name + ' (' + (i + 1) + ' of ' + files.length + ')...'; var base = doneBytes; return uploadFile('scan', run, x, function(n){ fill.style.width = (100 * (base + n) / total) + '%'; }).then(function(){ doneBytes = base + x.size; }); }); });
+  chain.then(function(){ clean('', 0, { scan: run }); }).catch(function(e){ showResult('Upload the class scan', { ok: false, error: 'Upload stopped: ' + errText(e) }); });
+}
+/* Called by the Cover the names window */
+function quickToOld(run){ closeView(); clean('', 0, { scan: run }); }
+function quickAfter(run, what){
+  closeView();
+  if (what === 'zip') rowanZip({ run: run });
+  else if (what === 'names') nameGrid({ run: run });
+}
+
+/* Version 33: Match names for scanned tests. The name strips come from your private folder and show only here. */
+function nameGrid(a){
+  busy('Match names: ' + a.run, 'Getting the name strips from your private folder...');
+  rpc('webNameCrops', [a.run]).then(function(r){
+    if (!r || !r.ok) return showResult('Match names', r);
+    var d = openDialog('Match names: ' + a.run, true);
+    if (!r.tests.length) { d.appendChild(el('p', '', 'This test has no scanned tests to match.')); buttons(d, [{ label: 'OK', cls: 'go', fn: closeDialog }]); return; }
+    var known = {};
+    r.students.forEach(function(s){ known[s.id] = s; });
+    var rows = r.tests.map(function(t){ var g = (!t.student && t.guess && known[t.guess] && !known[t.guess].other) ? t.guess : ''; return { t: t, pick: t.student || g, guessed: !!g }; });
+    var gc = {};   /* a guess shared by two tests, or a student already matched, is no guess */
+    rows.forEach(function(x){ if (x.guessed) gc[x.pick] = (gc[x.pick] || 0) + 1; });
+    rows.forEach(function(x){ if (x.guessed && (gc[x.pick] > 1 || rows.some(function(y){ return y.t.student === x.pick; }))) { x.pick = ''; x.guessed = false; } });
+    var need = rows.filter(function(x){ return !x.t.student && !x.guessed; });
+    var guessed = rows.filter(function(x){ return x.guessed; });
+    var done = rows.filter(function(x){ return x.t.student; });
+    var intro = [];
+    if (need.length) intro.push(plural(need.length, 'test') + ' need' + (need.length === 1 ? 's' : '') + ' you: pick the student.');
+    if (guessed.length) intro.push(plural(guessed.length, 'test') + ' filled in from the name the tool read. Glance at those too.');
+    if (!need.length && !guessed.length) intro.push('Every test is matched. Change one if it’s wrong.');
+    intro.push('Each grade stays with its test, so this works before or after Rowan grades. You can save some now and do the rest later.');
+    d.appendChild(el('p', '', intro.join(' ')));
+    var all = [];
+    function section(title, list){
+      if (!list.length) return;
+      var h = el('h4', '', title); h.style.cssText = 'margin:16px 0 4px;font-size:14px'; d.appendChild(h);
+      list.forEach(function(x){
+        var row = el('div', 'qrow');
+        var pic = el('div', 'qpic'); var img = el('img'); img.alt = 'Name strip of test ' + x.t.n; pic.appendChild(img);
+        if (!x.t.crop) pic.appendChild(el('span', '', 'No picture of the name for this one. Open See the work to tell who it is.'));
+        else driveFile({ id: x.t.crop, name: x.t.code + '.jpg', mime: 'image/jpeg' }).then(function(f){ img.src = URL.createObjectURL(new Blob([f.data], { type: 'image/jpeg' })); }).catch(function(){ pic.appendChild(el('span', '', 'Could not load the picture.')); });
+        var side = el('div', 'qside');
+        side.appendChild(el('b', '', 'Test ' + x.t.n)); side.appendChild(el('span', 'qcode', ' ' + x.t.code));
+        var sel = el('select'); var o0 = el('option', '', 'Pick the student...'); o0.value = ''; sel.appendChild(o0);
+        r.students.forEach(function(s){ var o = el('option', '', s.label + (s.other ? '  (has other work here)' : '')); o.value = s.id; sel.appendChild(o); });
+        sel.value = x.pick || '';
+        var note = el('div', 'qnote', x.guessed ? 'Filled in from the name the tool read.' : '');
+        side.appendChild(sel); side.appendChild(note);
+        sel.onchange = function(){ x.pick = sel.value; x.guessed = false; note.textContent = ''; check(); };
+        row.appendChild(pic); row.appendChild(side); d.appendChild(row);
+        all.push({ x: x, sel: sel, note: note });
+      });
+    }
+    section('Needs you', need);
+    section('Filled in from the name the tool read', guessed);
+    section('Already matched', done);
+    var err = el('div', 'err'); d.appendChild(err);
+    var btns = buttons(d, [{ label: 'Close', fn: closeDialog }, { label: 'Save', cls: 'go', fn: saveIt }]);
+    var go = btns.querySelector('.go');
+    function picks(){ return all.filter(function(y){ return y.sel.value && y.sel.value !== (y.x.t.student || ''); }).map(function(y){ return { code: y.x.t.code, studentId: y.sel.value }; }); }
+    function check(){
+      var used = {}, dup = 0;
+      all.forEach(function(y){ if (y.sel.value) used[y.sel.value] = (used[y.sel.value] || 0) + 1; });
+      all.forEach(function(y){ if (y.sel.value && used[y.sel.value] > 1) { dup++; y.note.textContent = 'This student is picked for more than one test.'; y.note.className = 'qnote bad'; } else { y.note.className = 'qnote'; if (y.note.textContent.indexOf('more than one') > -1) y.note.textContent = ''; } });
+      var n = picks().length, open = all.filter(function(y){ return !y.sel.value; }).length;
+      go.disabled = dup > 0 || !n;
+      go.textContent = n ? 'Save ' + plural(n, 'match', 'matches') : 'Save';
+      err.textContent = dup ? 'One student is picked twice.' : '';
+      err.style.color = dup ? '' : 'var(--muted)';
+      if (!dup && open) err.textContent = plural(open, 'test') + ' still without a student.';
+    }
+    function saveIt(){
+      var p = picks(); if (!p.length) return;
+      go.disabled = true; err.style.color = 'var(--muted)'; err.textContent = 'Saving...';
+      rpc('webMatchTests', [a.run, p]).then(function(res){
+        if (!res || !res.ok) { go.disabled = false; err.style.color = ''; err.textContent = (res && res.error) || 'Not saved.'; return; }
+        var lines = ['Matched ' + plural(res.matched, 'test') + '.' + (res.left ? ' ' + plural(res.left, 'test') + ' still to match.' : ' Every test is matched.')];
+        (res.skipped || []).concat(res.notes || []).forEach(function(t){ lines.push(t); });
+        showResult('Match names', { ok: true, text: lines.join(NL + NL) });
+      }).catch(function(e){ go.disabled = false; err.style.color = ''; err.textContent = errText(e); });
+    }
+    check();
+  }).catch(fail('Match names'));
 }
 
 /* See, add, replace or remove a test's answer key */
@@ -6547,7 +7233,11 @@ function openView(name, title, run){
   var fr = $('frame'); fr.srcdoc = '<p style="font-family:Arial;padding:30px;color:#5f6b7a">Loading...</p>';
   call('webView', name, run || '').then(function(html){ fr.srcdoc = html; }).catch(function(e){ fr.srcdoc = '<p style="font-family:Arial;padding:30px;color:#b3261e">' + errText(e).replace(/</g, '&lt;') + '</p>'; });
 }
-function closeView(){ $('view').hidden = true; $('frame').srcdoc = ''; refresh(); }
+function closeView(){
+  /* version 33: don't lose a class halfway through Cover the names */
+  try { var w = $('frame').contentWindow; if (w && w.S && w.S.busy && !confirm('The names are still being covered. Leave anyway? Tests not saved yet would need to be done again.')) return; } catch (e) {}
+  $('view').hidden = true; $('frame').srcdoc = ''; refresh();
+}
 $('viewBack').onclick = closeView;
 
 
@@ -6748,7 +7438,7 @@ function stepText(k, a){
   if (k === 'send') return a.toSend ? a.toSend + ' to send' : (a.graded ? 'all sent' : '');
   return '';
 }
-var CHIP = { clean: ['New files', ''], check: ['Needs you', 'you'], match: ['Needs you', 'you'], rowan: ['Waiting for Rowan', ''], review: ['Needs you', 'you'], send: ['Ready to send', 'you'], finish: ['All sent', 'done'], get: ['Not started', ''], old: ['Old run', ''] };
+var CHIP = { name: ['Needs you', 'you'], clean: ['New files', ''], check: ['Needs you', 'you'], match: ['Needs you', 'you'], rowan: ['Waiting for Rowan', ''], review: ['Needs you', 'you'], send: ['Ready to send', 'you'], finish: ['All sent', 'done'], get: ['Not started', ''], old: ['Old run', ''] };
 function checkNames(a){ openView('check', 'Check names: ' + a.run, a.run); }
 function review(){ openView('review', 'Review what Rowan was not sure about'); }
 function seeWork(a){ openView('viewer', a.run, a.run); }
@@ -6768,6 +7458,7 @@ function nextItems(){
       out.push({ title: title, sub: sub, label: left > 0 ? 'Check names' : a.checked ? 'Commit them' : 'Fix the boxes', fn: function(){ checkNames(a); } });
     }
     if (a.review) out.push({ title: plural(a.review, 'answer') + ' Rowan was not sure about', sub: a.run, label: 'Review', fn: review });
+    if (a.toName) out.push({ title: plural(a.toName, 'test') + ' to match to students', sub: a.run + '. Any time before you send grades; Rowan can grade first.', label: 'Match names', fn: function(){ nameGrid(a); } });   // version 33
     if (a.toSend && a.next === 'send') out.push({ title: plural(a.toSend, 'grade') + ' to send to Canvas', sub: a.run, label: 'Send to Canvas', fn: function(){ send(a); } });
     if (a.checks) out.push({ title: plural(a.checks, 'file') + ' flagged to look over', sub: a.run, label: 'See the work', fn: function(){ seeWork(a); } });
     if (a.toGrade && a.next === 'rowan' && isTest(a)) out.push({ title: plural(a.toGrade, 'test') + ' ready for Rowan', sub: a.run + '. Download the zip, drag it into your Rowan chat and say “grade.”', label: 'Download for Rowan', fn: function(){ rowanZip(a); } });
@@ -6796,7 +7487,8 @@ function cardFor(a){
   var c = el('div', 'card');
   var top = el('div', 'top'); top.appendChild(el('span', 'name', a.run));
   if (a.paper) top.appendChild(el('span', 'chip paper', 'Paper test'));
-  var chip = (a.next === 'rowan' && isTest(a)) ? ['Needs you', 'you'] : (CHIP[a.next] || ['', '']);   // version 32: the download is yours to do top.appendChild(el('span', 'chip' + (chip[1] ? ' ' + chip[1] : ''), chip[0]));
+  var chip = (a.next === 'rowan' && isTest(a)) ? ['Needs you', 'you'] : (CHIP[a.next] || ['', '']);   /* version 32: the download is yours to do */
+  top.appendChild(el('span', 'chip' + (chip[1] ? ' ' + chip[1] : ''), chip[0]));   /* version 33: this line had been swallowed by the comment above */
   c.appendChild(top);
   var st = stepState(a), tr = el('div', 'track');
   STEP_NAMES.forEach(function(s){
@@ -6813,6 +7505,7 @@ function cardFor(a){
   else if (a.next === 'rowan') act.appendChild(el('span', 'wait', 'Waiting for Rowan. Open your Rowan chat and say “grade.”'));
   else if (a.next === 'review') main = ['Review ' + plural(a.review, 'answer'), review];
   else if (a.next === 'send') main = ['Send ' + plural(a.toSend, 'grade') + ' to Canvas', function(){ send(a); }];
+  else if (a.next === 'name') { main = ['Match names (' + a.toName + ')', function(){ nameGrid(a); }]; act.appendChild(el('span', 'wait', 'Match each test to a student, then send the grades.')); }
   else if (a.next === 'get') main = a.paper ? ['Upload the class scan', function(){ uploadScan(a.run); }] : ['Get projects from Canvas', function(){ pull(a.canvas); }];
   if (a.next === 'finish') act.appendChild(el('span', 'facts', 'All sent. Finish it once no more late work is coming.'));
   if (a.next === 'old') act.appendChild(el('span', 'facts', 'Nothing for this one is left in the folders and Rowan has no grades under this name. Finish clears its leftover codes.'));
@@ -6822,6 +7515,7 @@ function cardFor(a){
   if (a.coded || a.graded) extra.push(['See the work', function(){ seeWork(a); }]);
   if (a.checks) extra.push(['Look over ' + a.checks + ' flagged', function(){ seeWork(a); }]);
   if (a.paper) extra.push([(a.key || a.notes) ? 'Answer key and notes ✓' : 'Add answer key and notes', function(){ keyDialog(a); }]);
+  if (a.toName && a.next !== 'name') extra.push(['Match names (' + a.toName + ')', function(){ nameGrid(a); }]);   // version 33
   if (a.paper && a.next !== 'get') extra.push(['Upload more scans', function(){ uploadScan(a.run); }]);
   if (a.tests) extra.push(['Class report', function(){ testReport(a); }]);   // version 32
   if (a.tests) extra.push([a.curved ? 'Square root curve ✓' : 'Square root curve', function(){ curveDialog(a); }]);
