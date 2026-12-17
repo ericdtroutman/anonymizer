@@ -1,7 +1,7 @@
 {
-  "version": 35,
+  "version": 36,
   "date": "2026-12-17",
-  "notes": "Set up a test before you scan: a new button on the home page lets you add the answer key, a blank copy of the test, points and notes. Upload the class scan later from the test's card.",
+  "notes": "Test report by standard: Class report > Download PDF report. Score summary, results by NYS standard, what to reteach, and every question. Class totals only.",
   "scopes": [
     "https://www.googleapis.com/auth/spreadsheets",
     "https://www.googleapis.com/auth/drive",

@@ -61,6 +61,13 @@
  *  is (the tool fills in the names it could read). The name area is painted
  *  white and the page saved as a flat picture, so the name is really gone.
  *  A test where a name still shows up is held back, NOT sent to Claude.
+ * Version 36 (2026-12-17): a test report by standard, as a PDF.
+ *  - Each question can carry its NYS science standard (HS-ESS1-4 and so on). Rowan tags them while grading;
+ *    you can type or change any of them in the points table (Answer key and notes). Yours always win.
+ *  - Class report > Download PDF report: score summary (average, middle, high, low, how many at mastery,
+ *    meeting and below, a score chart), results by standard, what to reteach first, and every question
+ *    (class percent, right / part / wrong, most common wrong answers). Class totals only: no names, no codes.
+ *    Meeting = 65% and mastery = 85%, the NYS Regents cut points.
  * Version 35 (2026-12-17): set up a test before you scan.
  *  - A "Set up a test" button on the home page: pick the test from Canvas, then add the answer key, a blank
  *    copy of the test, the points for each question and your notes. The test gets its card right away, with
@@ -298,7 +305,7 @@
  */
 
 const APP = 'Anonymizer';
-const APP_VERSION = 35;
+const APP_VERSION = 36;
 const NAME_BOXES = true;       // Version 28: you box names in Check names; the tool doesn't swap them
 const PAPER_TESTS_OFF = false;  // Version 27 turned paper tests off; version 32 turns them back on (true hides them again)   // Version 17: the app compares this with the newest version from Rowan
 const TAB_ROSTER = 'Roster';
@@ -4698,7 +4705,7 @@ function doGet() {
   // Version 17: the page starts with what it showed last time (codes and counts only), then refreshes
   let cached = 'null';
   try { cached = CacheService.getUserCache().get('status') || 'null'; } catch (e) { cached = 'null'; }
-  const html = webHomeHtml_().replace('/*CACHED_STATUS*/null', cached.replace(/</g, '\\u003c'));
+  const html = webHomeHtml_().replace('/*CACHED_STATUS*/null', cached.replace(/</g, '\\u003c')).replace('/*ESS_LIST*/{}', jsLit_(ESS_STANDARDS));
   return HtmlService.createHtmlOutput(html)
     .setTitle('Student Work Anonymizer')
     .addMetaTag('viewport', 'width=device-width, initial-scale=1');
@@ -5300,7 +5307,7 @@ const POINTS_PREFIX = 'Points - ';
 function pointsFrom_(text) {
   const out = [];
   String(text || '').split(/\r?\n/).forEach(line => {
-    const m = line.match(/^\s*Q(\d+)\s+([0-9]+(?:\.[0-9]+)?)\s*$/i);
+    const m = line.match(/^\s*Q(\d+)\s+([0-9]+(?:\.[0-9]+)?)(?:\s+.*)?\s*$/i);   // version 36: a standard may follow
     if (m && Number(m[1]) >= 1 && Number(m[1]) <= 200) out[Number(m[1]) - 1] = Number(m[2]);
   });
   for (let i = 0; i < out.length; i++) if (out[i] === undefined) out[i] = 1;
@@ -5310,10 +5317,15 @@ function pointsFrom_(text) {
 function webGetPoints(run) {
   const fo = readyFolderFor_(String(run || '').trim());
   const f = filesMatching_(fo, /^points - /i)[0];
-  return { ok: true, points: f ? pointsFrom_(f.getBlob().getDataAsString('UTF-8')) : [] };
+  const text = f ? f.getBlob().getDataAsString('UTF-8') : '';
+  // version 36: the standards you typed, and Rowan's tags (shown in grey where you typed none)
+  const rw = rowanStandards_(String(run || '').trim()), rowan = [];
+  Object.keys(rw).forEach(k => { const m = k.match(/^q(\d+)$/); if (m && Number(m[1]) <= 200) rowan[Number(m[1]) - 1] = rw[k].std; });
+  for (let i = 0; i < rowan.length; i++) if (rowan[i] === undefined) rowan[i] = '';
+  return { ok: true, points: f ? pointsFrom_(text) : [], standards: f ? standardsFrom_(text) : [], rowan: rowan };
 }
 /** Saves (or, with an empty list, removes) the points table. Through rpc. */
-function webSavePoints(run, list) {
+function webSavePoints(run, list, stds) {
   run = String(run || '').trim();
   if (!run) return { ok: false, error: 'Which test are these points for?' };
   const pts = (list || []).map(Number);
@@ -5324,7 +5336,7 @@ function webSavePoints(run, list) {
   if (!pts.length) { log_(run, '-', 'Points removed', 'In the app.'); return { ok: true, text: 'Points removed.' }; }
   const total = pts.reduce((a, b) => a + b, 0);
   const text = 'Points for each question, set by the teacher in the app. These win over points in the key or on the test.\n' +
-    'Questions: ' + pts.length + '. Total: ' + total + '.\n\n' + pts.map((x, i) => 'Q' + (i + 1) + ' ' + x).join('\n') + '\n';
+    'Questions: ' + pts.length + '. Total: ' + total + '.\n\n' + pts.map((x, i) => { const sd = stdList_((stds || [])[i]).join(', '); return 'Q' + (i + 1) + ' ' + x + (sd ? ' ' + sd : ''); }).join('\n') + '\n';
   fo.createFile(Utilities.newBlob(text, 'text/plain', POINTS_PREFIX + run.replace(/[\/\\]/g, '-') + '.txt'));
   log_(run, '-', 'Points saved', pts.length + ' questions, ' + total + ' points.');
   return { ok: true, text: 'Points saved: ' + pts.length + ' questions, ' + total + ' points in all.', total: total };
@@ -5424,6 +5436,7 @@ function webRowanFiles(run) {
   if (all) pick = coded;
   if (!pick.length) return { ok: false, error: 'There are no coded files for "' + run + '" in "2 Ready for Claude".' };
   const files = pick.map(x => ({ id: x.id, name: x.name, folder: x.added || '', mime: x.mime, size: x.size }));
+  try { ensureStandardsTab_(); } catch (e) { /* Rowan can still grade */ }   // version 36: where Rowan tags each question's standard
   const teacher = filesMatching_(readyFo, /^(answer key|grading notes|blank test|points - )/i)   // version 34: points
     .map(fl => ({ id: fl.getId(), name: fl.getName(), folder: '', mime: fl.getMimeType(), size: fl.getSize(), teacher: true }));
   const codes = {};
@@ -5503,7 +5516,7 @@ function webTestReport(run) {
     const q = qs[k];
     const wrong = Object.keys(q.wrong).map(x => q.wrong[x]).sort((a, b) => b.count - a.count).slice(0, 3);
     return { key: q.key, label: q.label, possible: q.possible, n: q.n, full: q.full, part: q.part, none: q.none,
-      pct: q.worth ? Math.round(1000 * q.earned / q.worth) / 10 : null, wrong: wrong };
+      pct: q.worth ? Math.round(1000 * q.earned / q.worth) / 10 : null, wrong: wrong, earned: q.earned, worth: q.worth };
   }).sort((a, b) => qnum(a.key) - qnum(b.key) || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
   students.sort((a, b) => (a.pct === null ? 999 : a.pct) - (b.pct === null ? 999 : b.pct) || a.name.localeCompare(b.name));
   const pcts = students.map(x => x.pct).filter(x => x !== null).sort((a, b) => a - b);
@@ -5512,6 +5525,295 @@ function webTestReport(run) {
     average: pcts.length ? Math.round(10 * pcts.reduce((s, x) => s + x, 0) / pcts.length) / 10 : null,
     median: mid === null ? null : Math.round(10 * mid) / 10, curved: students.some(x => x.curved),
     answers: questions.some(q => q.wrong.length) };
+}
+
+/* ===================== REPORT BY STANDARD (version 36) ===================== */
+/*
+ * Each test question can carry an NYS science standard (HS-ESS1-4 and so on). Where it comes from:
+ *  1. what you typed in the points table ("Points - <test>.txt": "Q4 2 HS-ESS1-4"), which always wins;
+ *  2. otherwise Rowan's tag on the "Standards" tab of the Claude Grades Sheet (Assignment | Question | Standard | What it tests).
+ * The PDF report is class totals only: no names, no codes. Meeting = 65% and mastery = 85%, the NYS Regents cut points.
+ */
+const STANDARDS_TAB = 'Standards';
+const STANDARDS_HEADERS = ['Assignment', 'Question', 'Standard', 'What it tests'];
+const REPORT_MEETS = 65, REPORT_MASTERY = 85;
+const ESS_STANDARDS = {
+  'HS-ESS1-1': 'The Sun and its energy', 'HS-ESS1-2': 'Big Bang theory', 'HS-ESS1-3': 'Stars make the elements',
+  'HS-ESS1-4': 'Orbits and gravity', 'HS-ESS1-5': 'Plate tectonics and crust ages', 'HS-ESS1-6': 'Early history of Earth',
+  'HS-ESS1-7': 'Cycles of the Sun, Earth and Moon',
+  'HS-ESS2-1': 'Earth’s surface processes', 'HS-ESS2-2': 'Feedbacks in Earth’s systems', 'HS-ESS2-3': 'Convection inside Earth',
+  'HS-ESS2-4': 'Energy flow and climate change', 'HS-ESS2-5': 'Water and Earth’s surface', 'HS-ESS2-6': 'Carbon cycle',
+  'HS-ESS2-7': 'Earth and life change together', 'HS-ESS2-8': 'Air masses and weather',
+  'HS-ESS3-1': 'Resources, hazards and people', 'HS-ESS3-2': 'Using and saving resources', 'HS-ESS3-3': 'Managing resources',
+  'HS-ESS3-4': 'Reducing human impact', 'HS-ESS3-5': 'Forecasting climate change', 'HS-ESS3-6': 'Human impact on Earth systems',
+  'HS-ETS1-1': 'Global challenges', 'HS-ETS1-2': 'Breaking down problems', 'HS-ETS1-3': 'Weighing solutions',
+  'HS-ETS1-4': 'Modeling solutions'
+};
+
+/** "hs ess1 4", "HS-ESS1-4" -> "HS-ESS1-4"; anything else is kept as typed (trimmed, at most 40 characters). */
+function normStd_(s) {
+  const t = String(s || '').trim();
+  const m = t.toUpperCase().replace(/[\s_]+/g, '').match(/^HS-?(ESS|ETS|PS|LS)(\d)-?(\d+)$/);
+  return m ? 'HS-' + m[1] + m[2] + '-' + m[3] : t.replace(/[\r\n|]+/g, ' ').slice(0, 40);
+}
+/** "HS-ESS1-4, HS-ESS1-7" -> ['HS-ESS1-4', 'HS-ESS1-7'] */
+function stdList_(s) { return String(s || '').split(/[,;]+/).map(normStd_).filter(Boolean); }
+
+/** The standards typed in the points table: [for Q1, Q2, ...] ('' where none). */
+function standardsFrom_(text) {
+  const out = [];
+  String(text || '').split(/\r?\n/).forEach(line => {
+    const m = line.match(/^\s*Q(\d+)\s+[0-9]+(?:\.[0-9]+)?(?:\s+(.*?))?\s*$/i);
+    if (m && Number(m[1]) >= 1 && Number(m[1]) <= 200) out[Number(m[1]) - 1] = stdList_(m[2]).join(', ');
+  });
+  for (let i = 0; i < out.length; i++) if (out[i] === undefined) out[i] = '';
+  return out;
+}
+
+/** Rowan's tags from the Standards tab: { q4: { std: 'HS-ESS1-4', what: 'Kepler's laws' } }. */
+function rowanStandards_(run) {
+  const out = {};
+  const book = claudeGradesBook_();
+  const sh = book ? book.getSheetByName(STANDARDS_TAB) : null;
+  if (!sh) return out;
+  sh.getDataRange().getValues().slice(1).forEach(r => {
+    if (String(r[0]).trim() !== run || !String(r[1]).trim() || !String(r[2]).trim()) return;
+    out[qKey_(r[1])] = { std: stdList_(r[2]).join(', '), what: String(r[3] || '').trim() };
+  });
+  return out;
+}
+
+/** Makes the Standards tab (after the other tabs, never first) so Rowan can write to it. */
+function ensureStandardsTab_() {
+  const book = claudeGradesBook_();
+  if (!book) return null;
+  let sh = book.getSheetByName(STANDARDS_TAB);
+  if (!sh) {
+    sh = book.insertSheet(STANDARDS_TAB, book.getSheets().length);
+    sh.getRange(1, 1, 1, STANDARDS_HEADERS.length).setValues([STANDARDS_HEADERS]).setFontWeight('bold').setBackground('#e8eef7');
+    sh.setFrozenRows(1);
+  }
+  return sh;
+}
+
+/** The standard(s) for every question of a test: { q4: { list: [...], from: 'you' | 'rowan', what } }. */
+function testStandards_(run) {
+  const out = {};
+  const rw = rowanStandards_(run);
+  Object.keys(rw).forEach(k => { const l = stdList_(rw[k].std); if (l.length) out[k] = { list: l, from: 'rowan', what: rw[k].what }; });
+  let mine = [];
+  try {
+    const f = filesMatching_(readyFolderFor_(run), /^points - /i)[0];
+    if (f) mine = standardsFrom_(f.getBlob().getDataAsString('UTF-8'));
+  } catch (e) { mine = []; }
+  mine.forEach((s, i) => { const l = stdList_(s); if (l.length) out['q' + (i + 1)] = { list: l, from: 'you', what: (rw['q' + (i + 1)] || {}).what || '' }; });
+  return out;
+}
+/** A question's standards, trying "q4b" and then "q4". */
+function stdFor_(stds, key) {
+  return stds[key] || stds[String(key).replace(/^(q\d+).*$/, '$1')] || null;
+}
+
+/** Everything the report needs, class totals only. */
+function reportData_(run) {
+  const r = webTestReport(run);
+  if (!r.ok) return r;
+  const stds = testStandards_(run);
+  const by = {};
+  r.questions.forEach(q => {
+    const s = stdFor_(stds, q.key);
+    q.standards = s ? s.list : [];
+    q.what = s ? s.what : '';
+    q.stdFrom = s ? s.from : '';
+    q.standards.forEach(code => {
+      const x = by[code] || (by[code] = { code: code, title: ESS_STANDARDS[code] || '', questions: [], earned: 0, worth: 0 });
+      x.questions.push(q.label.split(/\s/)[0]);
+      x.earned += q.earned; x.worth += q.worth;
+    });
+  });
+  const band = p => p === null ? '' : p >= REPORT_MASTERY ? 'Mastery' : p >= REPORT_MEETS ? 'Meeting' : 'Reteach';
+  const standards = Object.keys(by).sort().map(k => {
+    const x = by[k];
+    const pct = x.worth ? Math.round(1000 * x.earned / x.worth) / 10 : null;
+    return { code: x.code, title: x.title, questions: x.questions, pct: pct, band: band(pct) };
+  });
+  const pcts = r.students.map(x => x.pct).filter(x => x !== null);
+  const bins = [[90, 100], [80, 89], [70, 79], [65, 69], [55, 64], [0, 54]].map(b => ({
+    label: b[0] + '-' + b[1] + '%', count: pcts.filter(p => Math.round(p) >= b[0] && Math.round(p) <= b[1]).length }));
+  const totals = r.students.map(x => x.total).filter(Boolean);
+  return {
+    ok: true, run: run, n: r.students.length, average: r.average, median: r.median, curved: r.curved, waiting: r.waiting,
+    high: pcts.length ? Math.max.apply(null, pcts) : null, low: pcts.length ? Math.min.apply(null, pcts) : null,
+    total: totals.length ? Math.max.apply(null, totals) : null,
+    mastery: pcts.filter(p => p >= REPORT_MASTERY).length, meeting: pcts.filter(p => p >= REPORT_MEETS && p < REPORT_MASTERY).length,
+    below: pcts.filter(p => p < REPORT_MEETS).length, bins: bins,
+    questions: r.questions.map(q => ({ label: q.label, possible: q.possible, pct: q.pct, full: q.full, part: q.part, none: q.none,
+      standards: q.standards, wrong: q.wrong.map(w => ({ answer: w.answer, count: w.count })) })),
+    standards: standards, tagged: r.questions.filter(q => q.standards.length).length, answers: r.answers
+  };
+}
+
+/** Plain letters for the PDF's built-in font (it has no curly quotes and no letters outside Western European). */
+function pdfSafe_(s) {
+  return String(s === null || s === undefined ? '' : s)
+    .replace(/[\u2018\u2019\u201B]/g, "'").replace(/[\u201C\u201D\u201F]/g, '"').replace(/[\u2013\u2014\u2212]/g, '-')
+    .replace(/\u2026/g, '...').replace(/[\r\n\t]+/g, ' ').replace(/[^\x20-\x7E\xA0-\xFF]/g, '?');
+}
+
+/** The report as a PDF (base64). Class totals only. Through rpc. */
+async function webTestReportPdf(run) {
+  run = String(run || '').trim();
+  const d = reportData_(run);
+  if (!d.ok) return d;
+  const L = loadPdfLib_();
+  const bytes = await buildReportPdf_(L, d, Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'MMMM d, yyyy'));
+  log_(run, '-', 'Report made', 'PDF, class totals only.');
+  return { ok: true, name: run.replace(/[\/\\:*?"<>|]/g, '-') + ' report.pdf', b64: Utilities.base64Encode(Array.from(bytes)) };
+}
+
+async function buildReportPdf_(L, d, today) {
+  const doc = await L.PDFDocument.create();
+  doc.setTitle(pdfSafe_(d.run + ' report')); doc.setAuthor(''); doc.setCreator('Student Work Anonymizer'); doc.setProducer('Student Work Anonymizer');
+  const F = await doc.embedFont(L.StandardFonts.Helvetica), B = await doc.embedFont(L.StandardFonts.HelveticaBold);
+  const C = { ink: L.rgb(0.09, 0.13, 0.18), muted: L.rgb(0.34, 0.39, 0.46), line: L.rgb(0.85, 0.87, 0.91), soft: L.rgb(0.95, 0.96, 0.97),
+    navy: L.rgb(0.14, 0.22, 0.36), green: L.rgb(0.04, 0.43, 0.37), amber: L.rgb(0.80, 0.55, 0.05), red: L.rgb(0.71, 0.14, 0.09) };
+  const W = 612, H = 792, M = 48;
+  let page, y;
+  const pages = [];
+  const newPage = () => { page = doc.addPage([W, H]); pages.push(page); y = H - M; };
+  const room = h => { if (y - h < M + 24) newPage(); };
+  const pc = p => p === null || p === undefined ? '-' : Math.round(p) + '%';
+  const bandColor = p => p === null ? C.muted : p >= REPORT_MASTERY ? C.green : p >= REPORT_MEETS ? C.amber : C.red;
+  const text = (s, x, size, font, color) => page.drawText(pdfSafe_(s), { x: x, y: y, size: size, font: font || F, color: color || C.ink });
+  const wrap = (s, width, size, font) => {
+    const words = pdfSafe_(s).split(' '), lines = [];
+    let cur = '';
+    words.forEach(w => {
+      const t = cur ? cur + ' ' + w : w;
+      if ((font || F).widthOfTextAtSize(t, size) <= width || !cur) cur = t; else { lines.push(cur); cur = w; }
+    });
+    if (cur) lines.push(cur);
+    return lines.length ? lines : [''];
+  };
+  const para = (s, size, color, font) => { wrap(s, W - 2 * M, size, font).forEach(line => { room(size + 4); text(line, M, size, font, color); y -= size + 4; }); };
+  const heading = s => { room(40); y -= 10; text(s, M, 13, B, C.navy); y -= 6; page.drawLine({ start: { x: M, y: y }, end: { x: W - M, y: y }, thickness: 0.8, color: C.line }); y -= 14; };
+  const bar = (x, w, pct, color) => {
+    page.drawRectangle({ x: x, y: y - 1, width: w, height: 8, color: C.soft });
+    if (pct > 0) page.drawRectangle({ x: x, y: y - 1, width: w * Math.min(100, pct) / 100, height: 8, color: color });
+  };
+
+  newPage();
+  text(d.run, M, 20, B); y -= 22;
+  text('Class report  |  ' + today + '  |  ' + d.n + ' test' + (d.n === 1 ? '' : 's') + ' graded' + (d.total ? '  |  out of ' + d.total + ' points' : ''), M, 10, F, C.muted); y -= 16;
+  const notes = [];
+  if (d.curved) notes.push('Scores are before the square root curve.');
+  if (d.waiting) notes.push(d.waiting + ' answer' + (d.waiting === 1 ? ' is' : 's are') + ' still waiting in Review; Rowan\'s suggested points are counted for now.');
+  if (notes.length) para(notes.join(' '), 9.5, C.muted);
+
+  // ---- score summary ----
+  heading('Score summary');
+  const tiles = [['Average', pc(d.average)], ['Middle', pc(d.median)], ['High', pc(d.high)], ['Low', pc(d.low)]];
+  const tw = (W - 2 * M - 30) / 4;
+  room(52);
+  tiles.forEach((t, i) => {
+    const x = M + i * (tw + 10);
+    page.drawRectangle({ x: x, y: y - 30, width: tw, height: 44, color: C.soft });
+    page.drawText(t[0], { x: x + 10, y: y + 2, size: 9, font: F, color: C.muted });
+    page.drawText(t[1], { x: x + 10, y: y - 20, size: 18, font: B, color: C.ink });
+  });
+  y -= 52;
+  const per = n => d.n ? ' (' + Math.round(100 * n / d.n) + '%)' : '';
+  const bands = [['Mastery, 85% and up', d.mastery, C.green], ['Meeting, 65 to 84%', d.meeting, C.amber], ['Below 65%', d.below, C.red]];
+  room(20);
+  let bx = M;
+  bands.forEach(b => {
+    page.drawRectangle({ x: bx, y: y - 1, width: 8, height: 8, color: b[2] });
+    const s = b[0] + ': ' + b[1] + per(b[1]);
+    page.drawText(pdfSafe_(s), { x: bx + 12, y: y, size: 10, font: F, color: C.ink });
+    bx += 24 + F.widthOfTextAtSize(pdfSafe_(s), 10);
+  });
+  y -= 22;
+  const most = Math.max(1, ...d.bins.map(b => b.count));
+  d.bins.forEach(b => {
+    room(15);
+    text(b.label, M, 9.5, F, C.muted);
+    const low = Number(b.label.split('-')[0]);
+    const w = (W - 2 * M - 120) * b.count / most;
+    page.drawRectangle({ x: M + 70, y: y - 1, width: Math.max(w, 0.5), height: 9, color: low >= REPORT_MASTERY ? C.green : low >= REPORT_MEETS ? C.amber : C.red });
+    text(String(b.count), M + 76 + w, 9.5, B);
+    y -= 15;
+  });
+
+  // ---- by standard ----
+  heading('Results by standard');
+  if (!d.standards.length) {
+    para('No standards are tagged for this test yet. Rowan tags each question when grading, and you can set them in Answer key and notes (the points table).', 10, C.muted);
+  } else {
+    if (d.tagged < d.questions.length) para((d.questions.length - d.tagged) + ' question' + (d.questions.length - d.tagged === 1 ? ' has' : 's have') + ' no standard and ' + (d.questions.length - d.tagged === 1 ? 'is' : 'are') + ' left out of this table.', 9, C.muted);
+    room(18);
+    text('Standard', M, 9, B, C.muted); text('What it covers', M + 72, 9, B, C.muted); text('Questions', M + 262, 9, B, C.muted);
+    text('Class', M + 352, 9, B, C.muted); text('Level', M + 456, 9, B, C.muted);
+    y -= 14;
+    d.standards.forEach(s => {
+      const qs = wrap(s.questions.join(', '), 84, 9);
+      const what = wrap(s.title || '', 182, 9);
+      const h = Math.max(qs.length, what.length) * 11 + 5;
+      room(h);
+      text(s.code, M, 9.5, B);
+      what.forEach((l, i) => page.drawText(l, { x: M + 72, y: y - 11 * i, size: 9, font: F, color: C.ink }));
+      qs.forEach((l, i) => page.drawText(l, { x: M + 262, y: y - 11 * i, size: 9, font: F, color: C.ink }));
+      bar(M + 352, 62, s.pct || 0, bandColor(s.pct));
+      text(pc(s.pct), M + 420, 9.5, B);
+      text(s.band, M + 456, 9.5, B, bandColor(s.pct));
+      const ly = y - 11 * Math.max(qs.length, what.length) + 7;
+      y -= h;
+      page.drawLine({ start: { x: M, y: ly }, end: { x: W - M, y: ly }, thickness: 0.4, color: C.line });
+    });
+  }
+
+  // ---- reteach first ----
+  const weakStd = d.standards.filter(s => s.pct !== null && s.pct < REPORT_MEETS).sort((a, b) => a.pct - b.pct).slice(0, 3);
+  const weakQ = d.questions.filter(q => q.pct !== null && q.pct < REPORT_MEETS).sort((a, b) => a.pct - b.pct).slice(0, 5);
+  heading('Reteach first');
+  if (!weakStd.length && !weakQ.length) para('Every standard and every question is at 65% or above.', 10);
+  weakStd.forEach(s => para(s.code + (s.title ? ' (' + s.title + ')' : '') + ': ' + pc(s.pct) + ' of the points, on ' + s.questions.join(', ') + '.', 10));
+  weakQ.forEach(q => para(q.label + ': ' + pc(q.pct) + ' of the points' + (q.standards.length ? ' (' + q.standards.join(', ') + ')' : '') + '.' +
+    (q.wrong.length ? ' Most common wrong answer: "' + q.wrong[0].answer + '" (' + q.wrong[0].count + ').' : ''), 10));
+
+  // ---- question analysis ----
+  heading('Question by question');
+  if (!d.questions.length) para('Rowan\'s grades for this test have no question-by-question breakdown.', 10, C.muted);
+  else {
+    room(18);
+    const cols = [[M, 'Question'], [M + 104, 'Standard'], [M + 176, 'Pts'], [M + 202, 'Class'], [M + 290, 'Right/part/wrong'], [M + 366, 'Most common wrong answers']];
+    cols.forEach(c => text(c[1], c[0], 8.5, B, C.muted));
+    y -= 14;
+    d.questions.forEach(q => {
+      const ql = wrap(q.label, 100, 9);
+      const sl = q.standards.length ? q.standards : ['-'];
+      const wl = wrap(q.wrong.map(w => '"' + w.answer + '" ' + w.count).join(', '), W - M - (M + 366), 8.5);
+      const h = Math.max(ql.length, sl.length, wl.length) * 11 + 5;
+      room(h);
+      ql.forEach((l, i) => page.drawText(l, { x: M, y: y - 11 * i, size: 9, font: i ? F : B, color: C.ink }));
+      sl.forEach((l, i) => page.drawText(pdfSafe_(l), { x: M + 104, y: y - 11 * i, size: 8.5, font: F, color: C.ink }));
+      text(String(q.possible || ''), M + 176, 9);
+      bar(M + 202, 50, q.pct || 0, bandColor(q.pct));
+      text(pc(q.pct), M + 256, 9, B);
+      text(q.full + ' / ' + q.part + ' / ' + q.none, M + 290, 9);
+      wl.forEach((l, i) => page.drawText(l, { x: M + 366, y: y - 11 * i, size: 8.5, font: F, color: C.muted }));
+      const ly = y - 11 * Math.max(ql.length, sl.length, wl.length) + 7;
+      y -= h;
+      page.drawLine({ start: { x: M, y: ly }, end: { x: W - M, y: ly }, thickness: 0.4, color: C.line });
+    });
+    if (!d.answers) para('Rowan didn\'t note wrong answers for this test, so that column is empty.', 9, C.muted);
+  }
+
+  pages.forEach((p, i) => {
+    p.drawText(pdfSafe_('Class totals only: no student names or codes. Meeting = 65%, mastery = 85% (the NYS Regents cut points).'), { x: M, y: 26, size: 7.5, font: F, color: C.muted });
+    const pg = 'Page ' + (i + 1) + ' of ' + pages.length;
+    p.drawText(pg, { x: W - M - F.widthOfTextAtSize(pg, 7.5), y: 26, size: 7.5, font: F, color: C.muted });
+  });
+  return doc.save();
 }
 
 function webReleaseHeld(run, fileId) {
@@ -6656,7 +6958,8 @@ const WEB_HOME_HTML = `<!doctype html>
   .modal[hidden]{display:none}
   .dialog{background:#fff;border-radius:14px;width:560px;max-width:100%;max-height:90vh;overflow:auto;padding:22px 24px;box-shadow:0 18px 50px rgba(15,23,42,.28)}
   .dialog.wide{width:860px}
-  .pgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(92px,1fr));gap:6px;margin-top:8px}
+  .pgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(205px,1fr));gap:6px;margin-top:8px}
+  .dialog .pcell input.pstd{width:110px;font-size:13px}
   .pcell{display:flex!important;align-items:center;gap:6px;margin:0!important;font-weight:600;font-size:13px}
   .dialog .pcell input{width:58px;padding:5px 6px}
   .ptot{margin-left:auto}
@@ -6930,6 +7233,7 @@ function uploadFile(kind, run, file, progress){
 }
 function bar(d){ var b = el('div'); b.style.cssText = 'height:10px;background:var(--soft);border-radius:5px;overflow:hidden;margin:10px 0'; var i = el('i'); i.style.cssText = 'display:block;height:100%;width:0;background:var(--green);transition:width .2s'; b.appendChild(i); d.appendChild(b); return i; }
 
+var ESS_LIST = /*ESS_LIST*/{};
 /* Version 34: the points table. Type how many questions, then what each is worth. Saved as "Points - <test>.txt". */
 function pointsFields(d, run){
   d.appendChild(el('label', '', 'Points for each question (optional: without it, Rowan uses the points on the key or the test, else 1 each)'));
@@ -6942,17 +7246,29 @@ function pointsFields(d, run){
   top.appendChild(el('span', '', 'Set every question to')); top.appendChild(all); top.appendChild(setAll); top.appendChild(tot);
   d.appendChild(top);
   var grid = el('div', 'pgrid'); d.appendChild(grid);
-  var vals = [], loaded = '';
+  var vals = [], stds = [], rowan = [], loaded = '';
+  /* version 36: a standard box for each question, with the NYS Earth and Space codes to pick from */
+  if (!document.getElementById('essList')) {
+    var dl = el('datalist'); dl.id = 'essList';
+    Object.keys(ESS_LIST).forEach(function(k){ var o = el('option'); o.value = k; o.label = ESS_LIST[k]; dl.appendChild(o); });
+    document.body.appendChild(dl);
+  }
+  var hint = el('p', 'hint', 'Standard: type or pick one (HS-ESS1-4), or two with a comma. Grey ones are Rowan’s tags; what you type wins.'); hint.style.margin = '6px 0 0'; hint.hidden = true;
+  d.appendChild(hint);
   function draw(){
     var n = Math.max(0, Math.min(200, parseInt(nq.value, 10) || 0));
     while (vals.length < n) vals.push(1);
     vals.length = n;
-    grid.innerHTML = '';
+    while (stds.length < n) stds.push('');
+    stds.length = n;
+    grid.innerHTML = ''; hint.hidden = !n;
     vals.forEach(function(v, i){
       var c = el('label', 'pcell'); c.appendChild(el('span', '', 'Q' + (i + 1)));
       var x = el('input'); x.type = 'number'; x.min = '0'; x.step = '0.5'; x.value = String(v); x.setAttribute('aria-label', 'Points for question ' + (i + 1));
       x.oninput = function(){ vals[i] = x.value === '' ? NaN : Number(x.value); total(); };
-      c.appendChild(x); grid.appendChild(c);
+      var sx = el('input', 'pstd'); sx.type = 'text'; sx.setAttribute('list', 'essList'); sx.value = stds[i] || ''; sx.placeholder = rowan[i] || 'Standard'; sx.setAttribute('aria-label', 'Standard for question ' + (i + 1));
+      sx.oninput = function(){ stds[i] = sx.value.trim(); };
+      c.appendChild(x); c.appendChild(sx); grid.appendChild(c);
     });
     total();
   }
@@ -6964,18 +7280,24 @@ function pointsFields(d, run){
   }
   nq.oninput = draw;
   setAll.onclick = function(){ var v = Number(all.value); if (!(v >= 0)) return; vals = vals.map(function(){ return v; }); draw(); };
+  function state(){ return JSON.stringify([vals, stds.map(function(x){ return String(x || '').trim(); })]); }
   rpc('webGetPoints', [run]).then(function(r){
-    if (!r || !r.points || !r.points.length || nq.value) return;
-    vals = r.points.slice(); nq.value = String(vals.length); loaded = JSON.stringify(vals); draw();
+    if (!r) return;
+    rowan = r.rowan || [];
+    if (nq.value) return draw();
+    if (r.points && r.points.length) { vals = r.points.slice(); stds = (r.standards || []).slice(); nq.value = String(vals.length); }
+    else if (rowan.length) nq.value = String(rowan.length);
+    draw();
+    loaded = (r.points && r.points.length) ? state() : '';
   }).catch(function(){});
   return {
     /* saves the table if it changed; returns a few words for the summary, or '' */
     save: function(onStep){
-      var now = JSON.stringify(vals);
+      var now = state();
       if (now === loaded || (!vals.length && !loaded)) return Promise.resolve('');
       if (vals.some(function(v){ return !(v >= 0); })) return Promise.reject(new Error('Fill in the points for every question (0 is fine).'));
       onStep && onStep('Saving the points...');
-      return rpc('webSavePoints', [run, vals]).then(function(r){ if (!r || !r.ok) throw new Error((r && r.error) || 'Points not saved.'); loaded = now; return vals.length ? 'points saved (' + r.total + ' in all)' : 'points removed'; });
+      return rpc('webSavePoints', [run, vals, stds]).then(function(r){ if (!r || !r.ok) throw new Error((r && r.error) || 'Points not saved.'); loaded = now; return vals.length ? 'points saved (' + r.total + ' in all)' : 'points removed'; });
     }
   };
 }
@@ -7325,8 +7647,25 @@ function testReport(a){
     });
     d.appendChild(s);
     d.appendChild(el('p', 'hint', 'Red: under 65%. Names show only here, in your account. Rowan never sees them.')).style.marginTop = '8px';
-    buttons(d, [{ label: 'Close', cls: 'go', fn: function(){ closeDialog(); } }]);
+    buttons(d, [{ label: 'Close', fn: function(){ closeDialog(); } }, { label: 'Download PDF report', cls: 'go', fn: function(){ reportPdf(a); } }]);
   }).catch(fail('Class report'));
+}
+
+/* Version 36: the PDF report (class totals by standard; no names or codes in it) */
+function reportPdf(a){
+  busy('PDF report: ' + a.run, 'Making the report...');
+  rpc('webTestReportPdf', [a.run]).then(function(r){
+    if (!r || !r.ok) return showResult('PDF report', r);
+    var raw = atob(r.b64), u8 = new Uint8Array(raw.length);
+    for (var i = 0; i < raw.length; i++) u8[i] = raw.charCodeAt(i);
+    var url = URL.createObjectURL(new Blob([u8], { type: 'application/pdf' }));
+    var l = el('a'); l.href = url; l.download = r.name; l.style.display = 'none'; document.body.appendChild(l); l.click(); setTimeout(function(){ l.remove(); }, 2000);
+    var d = openDialog('PDF report: ' + a.run);
+    d.appendChild(el('p', '', 'Saved to your Downloads folder. It has class totals only: no names or codes, so it’s fine to share with your department.'));
+    var p = el('p'); var x = el('a', '', r.name); x.href = url; x.download = r.name; p.appendChild(x); d.appendChild(p);
+    d.appendChild(el('p', 'hint', 'Not in your Downloads? Click the name above.'));
+    buttons(d, [{ label: 'OK', cls: 'go', fn: closeDialog }]);
+  }).catch(fail('PDF report'));
 }
 
 /* Tests held back because a name may still be on them */
@@ -7635,6 +7974,7 @@ function cardFor(a){
   if (a.toName && a.next !== 'name') extra.push(['Match names (' + a.toName + ')', function(){ nameGrid(a); }]);   // version 33
   if (a.paper && a.next !== 'get') extra.push(['Upload more scans', function(){ uploadScan(a.run); }]);
   if (a.tests) extra.push(['Class report', function(){ testReport(a); }]);   // version 32
+  if (a.tests) extra.push(['PDF report', function(){ reportPdf(a); }]);   // version 36
   if (a.tests) extra.push([a.curved ? 'Square root curve ✓' : 'Square root curve', function(){ curveDialog(a); }]);
   if (a.coded && (a.next !== 'rowan' || !isTest(a))) extra.push([a.toGrade ? 'Download for Rowan (' + a.toGrade + ')' : 'Download for Rowan', function(){ rowanZip(a); }]);
   if (a.canvas && !a.paper && a.next !== 'get') extra.push(['Get late work', function(){ pull(a.canvas); }]);
